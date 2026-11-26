@@ -2,6 +2,7 @@
 #SingleInstance Off
 #NoTrayIcon
 #Include ..\Lib\WatchFolder.ahk
+#Include ..\Lib\JsonParser.ahk
 #Include ..\Lib\DeskStartup.ahk
 
 if (A_ScriptFullPath = A_LineFile && !IsSet(G_FsmTestMode)) {
@@ -1704,7 +1705,7 @@ LoadConfig() {
     ; Resolve backend kardenwort-desk config.ini location
     deskConfigPath := A_ScriptDir "\..\..\20260629183335-kardenwort-desk\config.ini"
     if (!FileExist(deskConfigPath) && G_DeskScriptPath != "") {
-        deskDir := RegExReplace(G_DeskScriptPath, "\\[^\\]+$")
+        deskDir := ExtractParentDir(G_DeskScriptPath)
         deskConfigPath := deskDir "\config.ini"
     }
     hasDeskConfig := FileExist(deskConfigPath)
@@ -1716,8 +1717,8 @@ LoadConfig() {
     global G_AutoSave := 0
     global G_AutoSaveOnClose := 0
     global G_FileWatcherIntervalMs := IniRead(configPath, "Settings", "FileWatcherIntervalMs", 1000)
-    global G_StartupTimeoutMs := Integer(IniRead(configPath, "Settings", "ControllerStartupTimeoutMs", 30000))
-    global G_StartupPollMs := Integer(IniRead(configPath, "Settings", "ControllerStartupPollMs", 250))
+    global G_StartupTimeoutMs := Integer(StripIniComment(IniRead(configPath, "Settings", "ControllerStartupTimeoutMs", 30000)))
+    global G_StartupPollMs := Integer(StripIniComment(IniRead(configPath, "Settings", "ControllerStartupPollMs", 250)))
     global G_AutoInjectGracePeriodSec := IniRead(configPath, "Settings", "AutoInjectGracePeriodSec", 6)
     global G_AutoInjectMaxFileAgeDiffSec := IniRead(configPath, "Settings", "AutoInjectMaxFileAgeDiffSec", 10)
 
@@ -1927,18 +1928,42 @@ global G_PendingBrowserLaunches := []
 global G_StartupTimeoutMs := 30000
 global G_StartupPollMs := 250
 
+ExtractParentDir(filePath) {
+    normalized := StrReplace(Trim(filePath), "/", "\")
+    return RegExReplace(normalized, "\\[^\\]+$")
+}
+
+StripIniComment(rawVal) {
+    return Trim(RegExReplace(String(rawVal), "\s*;.*$"))
+}
+
+UrlEncodeComponent(str) {
+    buf := Buffer(StrPut(str, "UTF-8") - 1)
+    StrPut(str, buf, "UTF-8")
+    out := ""
+    loop buf.Size {
+        b := NumGet(buf, A_Index - 1, "UChar")
+        if ((b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || b == 0x2D || b == 0x5F || b == 0x2E || b == 0x7E)
+            out .= Chr(b)
+        else
+            out .= Format("%{:02X}", b)
+    }
+    return out
+}
+
 ResolveControllerEndpoint() {
     global G_ServerHost, G_ServerPort, G_ControllerPort, G_ServerApiKey
     host := Trim(G_ServerHost) != "" ? Trim(G_ServerHost) : "127.0.0.1"
+    formattedHost := (InStr(host, ":") && !InStr(host, "[")) ? "[" . host . "]" : host
     port := G_ControllerPort ? Integer(G_ControllerPort) : (G_ServerPort ? Integer(G_ServerPort) : 18335)
-    return { host: host, port: port, token: G_ServerApiKey, baseUrl: "http://" . host . ":" . port }
+    return { host: host, port: port, token: G_ServerApiKey, baseUrl: "http://" . formattedHost . ":" . port }
 }
 
 LoadServerConfig() {
     global G_DeskScriptPath, G_ServerEnabled, G_ServerHost, G_ServerPort, G_ControllerPort, G_ServerApiKey, G_ServerStatus
     if (G_DeskScriptPath == "")
         return
-    deskDir := RegExReplace(G_DeskScriptPath, "\\[^\\]+$")
+    deskDir := ExtractParentDir(G_DeskScriptPath)
     deskConfigPath := deskDir . "\config.ini"
 
     if FileExist(deskConfigPath) {
@@ -2127,7 +2152,7 @@ EnsureControllerProcess() {
         return true
     if (G_ServerPID && ProcessExist(G_ServerPID))
         return true
-    deskDir := RegExReplace(G_DeskScriptPath, "\\[^\\]+$")
+    deskDir := ExtractParentDir(G_DeskScriptPath)
     cmd := '"' . G_DeskPythonPath . '" "' . G_DeskScriptPath . '" controller'
 
     try {
@@ -2139,8 +2164,21 @@ EnsureControllerProcess() {
     return true
 }
 
+global G_RestartGen := 0
+global G_RestartTimer := 0
+
+CancelPendingRestart() {
+    global G_RestartGen, G_RestartTimer
+    G_RestartGen += 1
+    if IsObject(G_RestartTimer) {
+        SetTimer(G_RestartTimer, 0)
+        G_RestartTimer := 0
+    }
+}
+
 StopStartupReadiness() {
     global G_Startup, G_Initialized, G_StartupGen, G_PendingBrowserLaunches
+    CancelPendingRestart()
     G_StartupGen += 1
     G_Initialized := false
     G_PendingBrowserLaunches := []
@@ -2182,16 +2220,20 @@ CompleteStartupInitialization() {
                 return
             }
         } finally Critical(prior ? prior : "Off")
-        if (itemKind == "args") {
-            ProcessArgs(payload)
-        } else if (payload.gen == G_StartupGen && IsObject(G_Startup) && G_Startup.phase == "ready") {
-            _ExecuteBrowserLaunch(payload.text, payload.mode, payload.zid)
+        try {
+            if (itemKind == "args") {
+                ProcessArgs(payload)
+            } else if (payload.gen == G_StartupGen && IsObject(G_Startup) && G_Startup.phase == "ready") {
+                _ExecuteBrowserLaunch(payload.text, payload.mode, payload.zid)
+            }
+        } catch as err {
+            OutputDebug("CompleteStartupInitialization item dispatch failed: " err.Message)
         }
     }
 }
 
 RestartServerProcess() {
-    global G_ServerEnabled, G_ServerPID, G_ServerStatus
+    global G_ServerEnabled, G_ServerPID, G_ServerStatus, G_RestartGen, G_RestartTimer
     StopStartupReadiness()
     LoadServerConfig()
     if (!G_ServerEnabled) {
@@ -2211,20 +2253,41 @@ RestartServerProcess() {
     G_ServerStatus := "Restarting..."
     UpdateTrayMenu()
 
-    ; Wait for port release (up to 30s)
-    loop 30 {
-        Sleep(1000)
-        if !CheckServerHealth(ep.host, ep.port)
-            break
-    }
+    ; Generation-owned asynchronous port-release polling (up to 30s, non-blocking)
+    restartGen := G_RestartGen
+    deadline := DllCall("GetTickCount64", "UInt64") + 30000
+    G_RestartTimer := PollRestartPortRelease.Bind(restartGen, ep.host, ep.port, deadline)
+    SetTimer(G_RestartTimer, 250)
+}
 
-    StartServerProcess()
+PollRestartPortRelease(restartGen, host, port, deadline) {
+    global G_RestartGen, G_RestartTimer, G_ServerEnabled, G_ServerStatus
+    if (restartGen != G_RestartGen) {
+        return
+    }
+    if (!G_ServerEnabled) {
+        CancelPendingRestart()
+        G_ServerStatus := "Disabled"
+        UpdateTrayMenu()
+        return
+    }
+    if (!CheckServerHealth(host, port)) {
+        CancelPendingRestart()
+        StartServerProcess()
+        return
+    }
+    if (DllCall("GetTickCount64", "UInt64") >= deadline) {
+        CancelPendingRestart()
+        G_ServerStatus := "Restart failed (port still busy)"
+        UpdateTrayMenu()
+        return
+    }
 }
 
 OpenServerLogsDir() {
     global G_DeskScriptPath
     if (G_DeskScriptPath != "") {
-        deskDir := RegExReplace(G_DeskScriptPath, "\\[^\\]+$")
+        deskDir := ExtractParentDir(G_DeskScriptPath)
         resultsDir := deskDir . "\results"
         if FileExist(resultsDir) {
             Run('explorer.exe "' . resultsDir . '"')
@@ -2237,9 +2300,6 @@ OpenServerLogsDir() {
 OpenAdminPanel() {
     ep := ResolveControllerEndpoint()
     adminUrl := ep.baseUrl . "/admin"
-    if (ep.token != "") {
-        adminUrl .= "?token=" . ep.token
-    }
     Run(adminUrl)
 }
 
@@ -2345,10 +2405,48 @@ CreateIconFromText(text, bgColor, textColor) {
     return hIcon
 }
 
-CommittedPrimitive(response, key, pattern) {
-    if !RegExMatch(response, '"' key '"\s*:\s*(' pattern ')(?=\s*[,}])', &match)
-        throw Error("Missing or invalid committed preference: " key)
-    return match[1]
+_ExtractConfigEnvelope(parsed) {
+    if !(parsed is Map)
+        throw ValueError("Config payload must be a JSON object")
+    envelope := parsed.Has("data") && (parsed["data"] is Map) ? parsed["data"] : parsed
+    return envelope
+}
+
+_RequireStringPref(values, ui, key, pattern) {
+    if !values.Has(key) || !JsonIsString(values[key])
+        throw ValueError("Missing or non-string committed preference: " key)
+    val := values[key]
+    if !RegExMatch(val, "^" pattern "$")
+        throw ValueError("Invalid committed preference value: " key)
+    if (ui is Map) && ui.Has(key) {
+        if !JsonIsString(ui[key]) || ui[key] != val
+            throw ValueError("Inconsistent ui/preferences value for: " key)
+    }
+    return val
+}
+
+_RequireIntPref(values, ui, key, minVal, maxVal) {
+    if !values.Has(key) || Type(values[key]) != "Integer"
+        throw ValueError("Missing or non-integer committed preference: " key)
+    val := values[key]
+    if (val < minVal || val > maxVal)
+        throw ValueError("Out-of-range committed preference: " key)
+    if (ui is Map) && ui.Has(key) {
+        if Type(ui[key]) != "Integer" || ui[key] != val
+            throw ValueError("Inconsistent ui/preferences value for: " key)
+    }
+    return val
+}
+
+_RequireBoolPref(values, ui, key) {
+    if !values.Has(key) || !JsonIsBool(values[key])
+        throw ValueError("Missing or non-boolean committed preference: " key)
+    val := values[key].value
+    if (ui is Map) && ui.Has(key) {
+        if !JsonIsBool(ui[key]) || ui[key].value != val
+            throw ValueError("Inconsistent ui/preferences value for: " key)
+    }
+    return val
 }
 
 LoadCommittedPreferences(response?) {
@@ -2362,16 +2460,29 @@ LoadCommittedPreferences(response?) {
         }
     }
     try {
-        CommittedPrimitive(response, "state_authority", '"sqlite"')
-        lang := Trim(CommittedPrimitive(response, "default_language", '"[a-z]{2,3}(-[a-z0-9]{2,8})*"'), '"')
-        theme := Trim(CommittedPrimitive(response, "theme", '"(dark|light|white|compact)"'), '"')
-        zoom := Integer(CommittedPrimitive(response, "default_zoom", "[0-9]+"))
-        autoUpdate := CommittedPrimitive(response, "auto_inject_updates", "true|false") == "true"
-        autoSave := CommittedPrimitive(response, "auto_save_on_edit", "true|false") == "true"
-        autoClose := CommittedPrimitive(response, "auto_save_on_close", "true|false") == "true"
-        if (zoom < 10 || zoom > 500 || lang == "und")
-            throw Error("Invalid committed preference")
-    } catch {
+        parsed := JsonParse(response)
+        envelope := _ExtractConfigEnvelope(parsed)
+        ui := envelope.Has("ui") && (envelope["ui"] is Map) ? envelope["ui"] : 0
+        authority := ""
+        if envelope.Has("state_authority") && JsonIsString(envelope["state_authority"])
+            authority := envelope["state_authority"]
+        else if (ui is Map) && ui.Has("state_authority") && JsonIsString(ui["state_authority"])
+            authority := ui["state_authority"]
+        if authority != "sqlite"
+            throw ValueError("Unsupported state authority")
+        if !envelope.Has("preferences") || !(envelope["preferences"] is Map) || !envelope["preferences"].Has("values") || !(envelope["preferences"]["values"] is Map)
+            throw ValueError("Missing preferences.values object")
+        values := envelope["preferences"]["values"]
+        lang := _RequireStringPref(values, ui, "default_language", "[a-z]{2,3}(-[a-z0-9]{2,8})*")
+        if lang == "und"
+            throw ValueError("Language cannot be und")
+        theme := _RequireStringPref(values, ui, "theme", "(dark|light|white|compact)")
+        zoom := _RequireIntPref(values, ui, "default_zoom", 10, 500)
+        autoUpdate := _RequireBoolPref(values, ui, "auto_inject_updates")
+        autoSave := _RequireBoolPref(values, ui, "auto_save_on_edit")
+        autoClose := _RequireBoolPref(values, ui, "auto_save_on_close")
+    } catch as err {
+        OutputDebug("LoadCommittedPreferences rejected snapshot: " err.Message)
         G_ServerStatus := "Preferences unavailable"
         return false
     }
@@ -2395,6 +2506,17 @@ ProjectCommittedTheme(theme) {
     return true
 }
 
+_ParseLanguageAck(response) {
+    parsed := JsonParse(response)
+    envelope := _ExtractConfigEnvelope(parsed)
+    if !envelope.Has("language") || !JsonIsString(envelope["language"])
+        throw ValueError("Missing acknowledged language")
+    lang := envelope["language"]
+    if !RegExMatch(lang, "^[a-z]{2,3}(-[a-z0-9]{2,8})*$") || lang == "und"
+        throw ValueError("Invalid acknowledged language")
+    return lang
+}
+
 SetLanguage(lang, notifyServer := true) {
     global G_Startup
     startup := 0
@@ -2402,14 +2524,17 @@ SetLanguage(lang, notifyServer := true) {
         startup := G_Startup
         startup.Stop()
     }
-    try return CommitLanguage(lang, notifyServer)
-    finally {
-        if IsObject(startup)
+    ok := false
+    try {
+        ok := CommitLanguage(lang, notifyServer)
+        return ok
+    } finally {
+        if IsObject(startup) && !ok
             G_Startup.Start()
     }
 
     CommitLanguage(lang, notifyServer) {
-        global G_CurrentLang, G_DefaultLanguage, G_ServerStatus
+        global G_CurrentLang, G_DefaultLanguage, G_ServerStatus, G_Startup
         if (notifyServer) {
             response := ""
             payload := '{"language": ' JSON_Stringify(lang) '}'
@@ -2418,8 +2543,9 @@ SetLanguage(lang, notifyServer := true) {
                 UpdateTrayMenu()
                 return false
             }
-            try lang := Trim(CommittedPrimitive(response, "language", '"[a-z]{2,3}(-[a-z0-9]{2,8})*"'), '"')
-            catch {
+            try lang := _ParseLanguageAck(response)
+            catch as err {
+                OutputDebug("SetLanguage invalid ack: " err.Message)
                 G_ServerStatus := "Language acknowledgment invalid"
                 UpdateTrayMenu()
                 return false
@@ -2429,38 +2555,18 @@ SetLanguage(lang, notifyServer := true) {
             UpdateTrayMenu()
             return false
         }
+        if (IsSet(G_Startup) && IsObject(G_Startup) && G_Startup.phase == "ready")
+            G_ServerStatus := "Running"
         UpdateTrayMenu()
         UpdateTrayIcon()
         return true
     }
 }
 
-; Deprecated file-host helper only. Canonical commands never call this writer.
-
-PersistIniLanguage(filePath, keyName, lang) {
-    if (!FileExist(filePath))
-        return false
-    try {
-        content := FileRead(filePath, "UTF-8")
-        pattern := "mi)^([ \t]*)" . keyName . "[ \t]*=.*$"
-        if RegExMatch(content, pattern) {
-            newContent := RegExReplace(content, pattern, "$1" . keyName . " = " . lang)
-            f := FileOpen(filePath, "w", "UTF-8-RAW")
-            f.Write(newContent)
-            f.Close()
-            return true
-        } else {
-            section := (keyName == "default_language") ? "settings" : "Settings"
-            IniWrite(lang, filePath, section, keyName)
-            return true
-        }
-    } catch {
-        return false
-    }
-}
-
 CycleLanguage() {
     global G_CurrentLang, langCodes
+    if (!IsObject(langCodes) || langCodes.Length == 0)
+        return false
     currentIndex := 0
     for i, code in langCodes {
         if (code == G_CurrentLang) {
@@ -2473,7 +2579,7 @@ CycleLanguage() {
     if (nextIndex > langCodes.Length)
         nextIndex := 1
 
-    SetLanguage(langCodes[nextIndex])
+    return SetLanguage(langCodes[nextIndex])
 }
 
 LaunchRestore(filePath) {
@@ -2883,21 +2989,13 @@ ExtractZidFromPath(pathOrZid) {
 BuildDeskBrowserUrl(sessionIdentifier, seqNum := 1) {
     global G_Theme
     ep := ResolveControllerEndpoint()
-    url := ep.baseUrl . "/?session_zid=" . sessionIdentifier . "&seq_num=" . seqNum . "&theme=" . G_Theme
-    if (ep.token != "") {
-        url .= "&token=" . ep.token
-    }
-    return url
+    return ep.baseUrl . "/?session_zid=" . UrlEncodeComponent(String(sessionIdentifier)) . "&seq_num=" . UrlEncodeComponent(String(seqNum)) . "&theme=" . UrlEncodeComponent(String(G_Theme))
 }
 
 BuildVerifyLanguageUrl(sessionIdentifier) {
     global G_Theme
     ep := ResolveControllerEndpoint()
-    url := ep.baseUrl . "/verify-language?session_zid=" . sessionIdentifier . "&theme=" . G_Theme
-    if (ep.token != "") {
-        url .= "&token=" . ep.token
-    }
-    return url
+    return ep.baseUrl . "/verify-language?session_zid=" . UrlEncodeComponent(String(sessionIdentifier)) . "&theme=" . UrlEncodeComponent(String(G_Theme))
 }
 
 LaunchBrowserTab(sourceText, textMode, presetZID := "") {
@@ -2907,26 +3005,47 @@ LaunchBrowserTab(sourceText, textMode, presetZID := "") {
     }
     ZID := presetZID != "" ? presetZID : A_Now
     ep := ResolveControllerEndpoint()
-    ready := IsObject(G_Startup) && G_Startup.phase == "ready" && Trim(G_CurrentLang) != "" && CheckServerHealth(ep.host, ep.port)
-    if (!ready) {
-        if (!G_ServerEnabled) {
-            TrayTip("Desk server is disabled or offline. Cannot open in browser.", "Kardenwort Error", 16)
-            return false
-        }
-        if (!IsObject(G_Startup) || G_Startup.phase != "waiting") {
-            StartServerProcess()
-        }
+    healthy := CheckServerHealth(ep.host, ep.port)
+    prior := A_IsCritical
+    Critical
+    try {
+        readyNow := healthy && IsObject(G_Startup) && G_Startup.phase == "ready" && Trim(G_CurrentLang) != ""
+    } finally Critical(prior ? prior : "Off")
+    if (readyNow) {
+        return _ExecuteBrowserLaunch(sourceText, textMode, ZID)
+    }
+    if (!G_ServerEnabled) {
+        TrayTip("Desk server is disabled or offline. Cannot open in browser.", "Kardenwort Error", 16)
+        return false
+    }
+    needStart := false
+    prior := A_IsCritical
+    Critical
+    try {
+        needStart := !IsObject(G_Startup) || G_Startup.phase != "waiting"
+    } finally Critical(prior ? prior : "Off")
+    if (needStart) {
+        StartServerProcess()
+    }
+    action := "fail"
+    prior := A_IsCritical
+    Critical
+    try {
         if (IsObject(G_Startup) && G_Startup.phase == "ready" && Trim(G_CurrentLang) != "") {
-            return _ExecuteBrowserLaunch(sourceText, textMode, ZID)
+            action := "launch"
+        } else if (IsObject(G_Startup) && G_Startup.phase == "waiting") {
+            G_PendingBrowserLaunches.Push({ text: sourceText, mode: textMode, zid: ZID, gen: G_StartupGen })
+            action := "queued"
         }
-        if (!IsObject(G_Startup) || G_Startup.phase != "waiting") {
-            TrayTip("Local controller server is not responding at " . ep.host . ":" . ep.port, "Kardenwort Error", 16)
-            return false
-        }
-        G_PendingBrowserLaunches.Push({ text: sourceText, mode: textMode, zid: ZID, gen: G_StartupGen })
+    } finally Critical(prior ? prior : "Off")
+    if (action == "launch") {
+        return _ExecuteBrowserLaunch(sourceText, textMode, ZID)
+    }
+    if (action == "queued") {
         return true
     }
-    return _ExecuteBrowserLaunch(sourceText, textMode, ZID)
+    TrayTip("Local controller server is not responding at " . ep.host . ":" . ep.port, "Kardenwort Error", 16)
+    return false
 }
 
 _ExecuteBrowserLaunch(sourceText, textMode, ZID) {
@@ -4112,8 +4231,8 @@ F5:: {
 ; Dynamic mouse trigger: Left Click held + Middle Click double-tap to cycle language
 ~LButton & MButton:: {
     if (A_PriorHotkey == "~LButton & MButton" && A_TimeSincePriorHotkey < G_MultiTapTimeout) {
-        CycleLanguage()
-        TrayTip("Kardenwort language: " G_CurrentLang, "Kardenwort", 1)
+        if CycleLanguage()
+            TrayTip("Kardenwort language: " G_CurrentLang, "Kardenwort", 1)
     }
 }
 

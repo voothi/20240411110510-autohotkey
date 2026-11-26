@@ -3,12 +3,15 @@ class DeskStartup {
     __New(host, port, token, timeoutMs, pollMs, onReady := 0) {
         if (timeoutMs < 100 || pollMs < 10 || pollMs > timeoutMs)
             throw ValueError("Invalid controller readiness timing")
-        this.url := "http://" host ":" port "/api/v1/config"
+        formattedHost := (InStr(host, ":") && !InStr(host, "[")) ? "[" host "]" : host
+        this.url := "http://" formattedHost ":" port "/api/v1/config"
         this.token := token
         this.timeoutMs := timeoutMs
         this.pollMs := pollMs
         this.phase := "stopped"
+        this.gen := 0
         this.request := 0
+        this.requestGen := 0
         this.timer := 0
         this.readyTimer := 0
         this.onReady := onReady
@@ -16,6 +19,7 @@ class DeskStartup {
 
     Start() {
         this.Stop()
+        this.gen += 1
         this.timer := ObjBindMethod(this, "Poll")
         this.phase := "waiting"
         this.deadline := DllCall("GetTickCount64", "UInt64") + this.timeoutMs
@@ -25,6 +29,7 @@ class DeskStartup {
     }
 
     Stop() {
+        this.gen += 1
         this.phase := "stopped"
         if IsObject(this.timer)
             SetTimer(this.timer, 0)
@@ -64,6 +69,7 @@ class DeskStartup {
             try {
                 this.BeginRequest()
             } catch as err {
+                OutputDebug("Desk startup BeginRequest error: " err.Message)
                 this.AbortRequest()
             }
             return
@@ -79,10 +85,13 @@ class DeskStartup {
     }
 
     BeginRequest() {
+        remaining := this.deadline - DllCall("GetTickCount64", "UInt64")
+        recvTimeout := Max(1000, Min(5000, remaining))
         request := ComObject("WinHttp.WinHttpRequest.5.1")
         this.request := request
+        this.requestGen := this.gen
         request.Open("GET", this.url, true)
-        request.SetTimeouts(500, 500, 1000, 1000)
+        request.SetTimeouts(500, 500, 1000, recvTimeout)
         if this.token != ""
             request.SetRequestHeader("X-API-Token", this.token)
         request.Send()
@@ -90,14 +99,24 @@ class DeskStartup {
 
     Receive() {
         request := this.request
+        reqGen := this.requestGen
         this.request := 0
-        if request.Status == 503
+        if (reqGen != this.gen || this.phase != "waiting")
             return
-        if request.Status != 200 {
-            this.Fail("Preferences unavailable (HTTP " request.Status ")")
+        try {
+            status := request.Status
+            body := request.ResponseText
+        } catch as err {
+            OutputDebug("Desk startup Receive COM error: " err.Message)
             return
         }
-        if !LoadCommittedPreferences(request.ResponseText) {
+        if status == 503
+            return
+        if status != 200 {
+            this.Fail("Preferences unavailable (HTTP " status ")")
+            return
+        }
+        if !LoadCommittedPreferences(body) {
             this.Fail("Preferences unavailable (invalid snapshot)")
             return
         }
@@ -111,7 +130,11 @@ class DeskStartup {
                 SetTimer(this.readyTimer, -1)
             }
         } catch as err {
-            this.Fail("Tray projection failed")
+            OutputDebug("Desk startup tray projection error: " err.Message)
+            this.Stop()
+            this.phase := "failed"
+            global G_ServerStatus := "Tray projection failed"
+            try UpdateTrayMenu()
         }
     }
 
