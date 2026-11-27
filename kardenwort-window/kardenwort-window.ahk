@@ -1963,7 +1963,7 @@ LoadServerConfig() {
     global G_DeskScriptPath, G_ServerEnabled, G_ServerHost, G_ServerPort, G_ControllerPort, G_ServerApiKey, G_ServerStatus
     if (G_DeskScriptPath == "")
         return
-    deskDir := ExtractParentDir(G_DeskScriptPath)
+    deskDir := RegExReplace(StrReplace(Trim(G_DeskScriptPath), "/", "\"), "\\[^\\]+$")
     deskConfigPath := deskDir . "\config.ini"
 
     if FileExist(deskConfigPath) {
@@ -2152,7 +2152,7 @@ EnsureControllerProcess() {
         return true
     if (G_ServerPID && ProcessExist(G_ServerPID))
         return true
-    deskDir := ExtractParentDir(G_DeskScriptPath)
+    deskDir := RegExReplace(StrReplace(Trim(G_DeskScriptPath), "/", "\"), "\\[^\\]+$")
     cmd := '"' . G_DeskPythonPath . '" "' . G_DeskScriptPath . '" controller'
 
     try {
@@ -2164,21 +2164,8 @@ EnsureControllerProcess() {
     return true
 }
 
-global G_RestartGen := 0
-global G_RestartTimer := 0
-
-CancelPendingRestart() {
-    global G_RestartGen, G_RestartTimer
-    G_RestartGen += 1
-    if IsObject(G_RestartTimer) {
-        SetTimer(G_RestartTimer, 0)
-        G_RestartTimer := 0
-    }
-}
-
 StopStartupReadiness() {
     global G_Startup, G_Initialized, G_StartupGen, G_PendingBrowserLaunches
-    CancelPendingRestart()
     G_StartupGen += 1
     G_Initialized := false
     G_PendingBrowserLaunches := []
@@ -2220,20 +2207,16 @@ CompleteStartupInitialization() {
                 return
             }
         } finally Critical(prior ? prior : "Off")
-        try {
-            if (itemKind == "args") {
-                ProcessArgs(payload)
-            } else if (payload.gen == G_StartupGen && IsObject(G_Startup) && G_Startup.phase == "ready") {
-                _ExecuteBrowserLaunch(payload.text, payload.mode, payload.zid)
-            }
-        } catch as err {
-            OutputDebug("CompleteStartupInitialization item dispatch failed: " err.Message)
+        if (itemKind == "args") {
+            ProcessArgs(payload)
+        } else if (payload.gen == G_StartupGen && IsObject(G_Startup) && G_Startup.phase == "ready") {
+            _ExecuteBrowserLaunch(payload.text, payload.mode, payload.zid)
         }
     }
 }
 
 RestartServerProcess() {
-    global G_ServerEnabled, G_ServerPID, G_ServerStatus, G_RestartGen, G_RestartTimer
+    global G_ServerEnabled, G_ServerPID, G_ServerStatus, G_StartupGen
     StopStartupReadiness()
     LoadServerConfig()
     if (!G_ServerEnabled) {
@@ -2254,40 +2237,37 @@ RestartServerProcess() {
     UpdateTrayMenu()
 
     ; Generation-owned asynchronous port-release polling (up to 30s, non-blocking)
-    restartGen := G_RestartGen
+    restartGen := G_StartupGen
     deadline := DllCall("GetTickCount64", "UInt64") + 30000
-    G_RestartTimer := PollRestartPortRelease.Bind(restartGen, ep.host, ep.port, deadline)
-    SetTimer(G_RestartTimer, 250)
-}
-
-PollRestartPortRelease(restartGen, host, port, deadline) {
-    global G_RestartGen, G_RestartTimer, G_ServerEnabled, G_ServerStatus
-    if (restartGen != G_RestartGen) {
-        return
+    PollPortRelease() {
+        if (restartGen != G_StartupGen) {
+            SetTimer(PollPortRelease, 0)
+            return
+        }
+        if (!G_ServerEnabled) {
+            SetTimer(PollPortRelease, 0)
+            G_ServerStatus := "Disabled"
+            UpdateTrayMenu()
+            return
+        }
+        if (!CheckServerHealth(ep.host, ep.port)) {
+            SetTimer(PollPortRelease, 0)
+            StartServerProcess()
+            return
+        }
+        if (DllCall("GetTickCount64", "UInt64") >= deadline) {
+            SetTimer(PollPortRelease, 0)
+            G_ServerStatus := "Restart failed (port still busy)"
+            UpdateTrayMenu()
+        }
     }
-    if (!G_ServerEnabled) {
-        CancelPendingRestart()
-        G_ServerStatus := "Disabled"
-        UpdateTrayMenu()
-        return
-    }
-    if (!CheckServerHealth(host, port)) {
-        CancelPendingRestart()
-        StartServerProcess()
-        return
-    }
-    if (DllCall("GetTickCount64", "UInt64") >= deadline) {
-        CancelPendingRestart()
-        G_ServerStatus := "Restart failed (port still busy)"
-        UpdateTrayMenu()
-        return
-    }
+    SetTimer(PollPortRelease, 250)
 }
 
 OpenServerLogsDir() {
     global G_DeskScriptPath
     if (G_DeskScriptPath != "") {
-        deskDir := ExtractParentDir(G_DeskScriptPath)
+        deskDir := RegExReplace(StrReplace(Trim(G_DeskScriptPath), "/", "\"), "\\[^\\]+$")
         resultsDir := deskDir . "\results"
         if FileExist(resultsDir) {
             Run('explorer.exe "' . resultsDir . '"')
@@ -2405,48 +2385,186 @@ CreateIconFromText(text, bgColor, textColor) {
     return hIcon
 }
 
-_ExtractConfigEnvelope(parsed) {
+CommittedPrimitive(response, key := "", pattern := "") {
+    if Type(response) != "String" || StrLen(response) > 1048576
+        throw ValueError("Invalid JSON response input")
+    state := { text: response, pos: 1, len: StrLen(response), maxDepth: 32 }
+
+    SkipWs() {
+        while state.pos <= state.len {
+            ch := SubStr(state.text, state.pos, 1)
+            if (ch == " " || ch == "`t" || ch == "`r" || ch == "`n")
+                state.pos += 1
+            else
+                break
+        }
+    }
+    ReadHex4() {
+        hex := SubStr(state.text, state.pos, 4)
+        if StrLen(hex) != 4 || !RegExMatch(hex, "^[0-9A-Fa-f]{4}$")
+            throw ValueError("Invalid unicode escape")
+        state.pos += 4
+        return Integer("0x" hex)
+    }
+    ParseString() {
+        static simple := Map('"', '"', "\", "\", "/", "/", "b", "`b", "f", "`f", "n", "`n", "r", "`r", "t", "`t")
+        state.pos += 1
+        out := ""
+        while state.pos <= state.len {
+            ch := SubStr(state.text, state.pos, 1)
+            state.pos += 1
+            if ch == '"'
+                return out
+            if ch == "\" {
+                if state.pos > state.len
+                    throw ValueError("Truncated escape")
+                esc := SubStr(state.text, state.pos, 1)
+                state.pos += 1
+                if simple.Has(esc) {
+                    out .= simple[esc]
+                    continue
+                }
+                if esc == "u" {
+                    code := ReadHex4()
+                    if (code >= 0xD800 && code <= 0xDBFF) {
+                        if SubStr(state.text, state.pos, 2) != "\u"
+                            throw ValueError("Unpaired high surrogate")
+                        state.pos += 2
+                        low := ReadHex4()
+                        if (low < 0xDC00 || low > 0xDFFF)
+                            throw ValueError("Invalid low surrogate")
+                        out .= Chr(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00))
+                        continue
+                    }
+                    if (code >= 0xDC00 && code <= 0xDFFF)
+                        throw ValueError("Unpaired low surrogate")
+                    out .= Chr(code)
+                    continue
+                }
+                throw ValueError("Invalid escape")
+            }
+            if Ord(ch) < 0x20
+                throw ValueError("Unescaped control char")
+            out .= ch
+        }
+        throw ValueError("Unterminated string")
+    }
+    ParseVal(depth) {
+        if depth > state.maxDepth
+            throw ValueError("Depth exceeded")
+        SkipWs()
+        if state.pos > state.len
+            throw ValueError("Unexpected EOF")
+        ch := SubStr(state.text, state.pos, 1)
+        if ch == "{" {
+            obj := Map()
+            obj.CaseSense := "On"
+            state.pos += 1
+            SkipWs()
+            if state.pos <= state.len && SubStr(state.text, state.pos, 1) == "}" {
+                state.pos += 1
+                return obj
+            }
+            loop {
+                SkipWs()
+                if state.pos > state.len || SubStr(state.text, state.pos, 1) != '"'
+                    throw ValueError("Expected key")
+                k := ParseString()
+                if obj.Has(k)
+                    throw ValueError("Duplicate key: " k)
+                SkipWs()
+                if state.pos > state.len || SubStr(state.text, state.pos, 1) != ":"
+                    throw ValueError("Expected colon")
+                state.pos += 1
+                obj[k] := ParseVal(depth + 1)
+                SkipWs()
+                if state.pos > state.len
+                    throw ValueError("Unterminated object")
+                sep := SubStr(state.text, state.pos, 1)
+                state.pos += 1
+                if sep == "}"
+                    return obj
+                if sep != ","
+                    throw ValueError("Expected comma")
+            }
+        }
+        if ch == "[" {
+            arr := []
+            state.pos += 1
+            SkipWs()
+            if state.pos <= state.len && SubStr(state.text, state.pos, 1) == "]" {
+                state.pos += 1
+                return arr
+            }
+            loop {
+                arr.Push(ParseVal(depth + 1))
+                SkipWs()
+                if state.pos > state.len
+                    throw ValueError("Unterminated array")
+                sep := SubStr(state.text, state.pos, 1)
+                state.pos += 1
+                if sep == "]"
+                    return arr
+                if sep != ","
+                    throw ValueError("Expected comma")
+            }
+        }
+        if ch == '"'
+            return ParseString()
+        if SubStr(state.text, state.pos, 4) == "true" {
+            state.pos += 4
+            return { __jsonKind: "bool", value: true }
+        }
+        if SubStr(state.text, state.pos, 5) == "false" {
+            state.pos += 5
+            return { __jsonKind: "bool", value: false }
+        }
+        if SubStr(state.text, state.pos, 4) == "null" {
+            state.pos += 4
+            return { __jsonKind: "null" }
+        }
+        rest := SubStr(state.text, state.pos)
+        if RegExMatch(rest, "^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", &m) {
+            raw := m[0]
+            state.pos += StrLen(raw)
+            return (InStr(raw, ".") || InStr(raw, "e") || InStr(raw, "E")) ? Float(raw) : Integer(raw)
+        }
+        throw ValueError("Unexpected token")
+    }
+
+    SkipWs()
+    if state.pos > state.len
+        throw ValueError("Empty JSON")
+    parsed := ParseVal(0)
+    SkipWs()
+    if state.pos <= state.len
+        throw ValueError("Trailing JSON characters")
+    if key == ""
+        return parsed
     if !(parsed is Map)
-        throw ValueError("Config payload must be a JSON object")
-    envelope := parsed.Has("data") && (parsed["data"] is Map) ? parsed["data"] : parsed
-    return envelope
-}
-
-_RequireStringPref(values, ui, key, pattern) {
-    if !values.Has(key) || !JsonIsString(values[key])
-        throw ValueError("Missing or non-string committed preference: " key)
-    val := values[key]
-    if !RegExMatch(val, "^" pattern "$")
-        throw ValueError("Invalid committed preference value: " key)
-    if (ui is Map) && ui.Has(key) {
-        if !JsonIsString(ui[key]) || ui[key] != val
-            throw ValueError("Inconsistent ui/preferences value for: " key)
+        throw ValueError("Expected JSON object")
+    env := parsed.Has("data") && (parsed["data"] is Map) ? parsed["data"] : parsed
+    if !env.Has(key)
+        throw ValueError("Missing committed key: " key)
+    val := env[key]
+    if Type(val) == "String" {
+        if pattern != "" && !RegExMatch('"' val '"', "^" pattern "$")
+            throw ValueError("Invalid string for: " key)
+        return '"' val '"'
     }
-    return val
-}
-
-_RequireIntPref(values, ui, key, minVal, maxVal) {
-    if !values.Has(key) || Type(values[key]) != "Integer"
-        throw ValueError("Missing or non-integer committed preference: " key)
-    val := values[key]
-    if (val < minVal || val > maxVal)
-        throw ValueError("Out-of-range committed preference: " key)
-    if (ui is Map) && ui.Has(key) {
-        if Type(ui[key]) != "Integer" || ui[key] != val
-            throw ValueError("Inconsistent ui/preferences value for: " key)
+    if IsObject(val) && val.HasOwnProp("__jsonKind") && val.__jsonKind == "bool" {
+        rawBool := val.value ? "true" : "false"
+        if pattern != "" && !RegExMatch(rawBool, "^" pattern "$")
+            throw ValueError("Invalid bool for: " key)
+        return rawBool
     }
-    return val
-}
-
-_RequireBoolPref(values, ui, key) {
-    if !values.Has(key) || !JsonIsBool(values[key])
-        throw ValueError("Missing or non-boolean committed preference: " key)
-    val := values[key].value
-    if (ui is Map) && ui.Has(key) {
-        if !JsonIsBool(ui[key]) || ui[key].value != val
-            throw ValueError("Inconsistent ui/preferences value for: " key)
+    if Type(val) == "Integer" {
+        rawInt := String(val)
+        if pattern != "" && !RegExMatch(rawInt, "^" pattern "$")
+            throw ValueError("Invalid int for: " key)
+        return rawInt
     }
-    return val
+    throw ValueError("Unsupported committed primitive type for: " key)
 }
 
 LoadCommittedPreferences(response?) {
@@ -2459,28 +2577,54 @@ LoadCommittedPreferences(response?) {
             return false
         }
     }
+    ReqStr(values, ui, key, pat) {
+        if !values.Has(key) || Type(values[key]) != "String" || !RegExMatch(values[key], "^" pat "$")
+            throw ValueError("Invalid string pref: " key)
+        v := values[key]
+        if (ui is Map) && ui.Has(key) && (Type(ui[key]) != "String" || ui[key] != v)
+            throw ValueError("Inconsistent ui pref: " key)
+        return v
+    }
+    ReqInt(values, ui, key, minV, maxV) {
+        if !values.Has(key) || Type(values[key]) != "Integer" || values[key] < minV || values[key] > maxV
+            throw ValueError("Invalid int pref: " key)
+        v := values[key]
+        if (ui is Map) && ui.Has(key) && (Type(ui[key]) != "Integer" || ui[key] != v)
+            throw ValueError("Inconsistent ui pref: " key)
+        return v
+    }
+    ReqBool(values, ui, key) {
+        if !values.Has(key) || !IsObject(values[key]) || !values[key].HasOwnProp("__jsonKind") || values[key].__jsonKind != "bool"
+            throw ValueError("Invalid bool pref: " key)
+        v := values[key].value
+        if (ui is Map) && ui.Has(key) && (!IsObject(ui[key]) || !ui[key].HasOwnProp("__jsonKind") || ui[key].__jsonKind != "bool" || ui[key].value != v)
+            throw ValueError("Inconsistent ui pref: " key)
+        return v
+    }
     try {
-        parsed := JsonParse(response)
-        envelope := _ExtractConfigEnvelope(parsed)
+        parsed := CommittedPrimitive(response)
+        if !(parsed is Map)
+            throw ValueError("Config payload must be object")
+        envelope := parsed.Has("data") && (parsed["data"] is Map) ? parsed["data"] : parsed
         ui := envelope.Has("ui") && (envelope["ui"] is Map) ? envelope["ui"] : 0
         authority := ""
-        if envelope.Has("state_authority") && JsonIsString(envelope["state_authority"])
+        if envelope.Has("state_authority") && Type(envelope["state_authority"]) == "String"
             authority := envelope["state_authority"]
-        else if (ui is Map) && ui.Has("state_authority") && JsonIsString(ui["state_authority"])
+        else if (ui is Map) && ui.Has("state_authority") && Type(ui["state_authority"]) == "String"
             authority := ui["state_authority"]
         if authority != "sqlite"
             throw ValueError("Unsupported state authority")
         if !envelope.Has("preferences") || !(envelope["preferences"] is Map) || !envelope["preferences"].Has("values") || !(envelope["preferences"]["values"] is Map)
             throw ValueError("Missing preferences.values object")
         values := envelope["preferences"]["values"]
-        lang := _RequireStringPref(values, ui, "default_language", "[a-z]{2,3}(-[a-z0-9]{2,8})*")
+        lang := ReqStr(values, ui, "default_language", "[a-z]{2,3}(-[a-z0-9]{2,8})*")
         if lang == "und"
             throw ValueError("Language cannot be und")
-        theme := _RequireStringPref(values, ui, "theme", "(dark|light|white|compact)")
-        zoom := _RequireIntPref(values, ui, "default_zoom", 10, 500)
-        autoUpdate := _RequireBoolPref(values, ui, "auto_inject_updates")
-        autoSave := _RequireBoolPref(values, ui, "auto_save_on_edit")
-        autoClose := _RequireBoolPref(values, ui, "auto_save_on_close")
+        theme := ReqStr(values, ui, "theme", "(dark|light|white|compact)")
+        zoom := ReqInt(values, ui, "default_zoom", 10, 500)
+        autoUpdate := ReqBool(values, ui, "auto_inject_updates")
+        autoSave := ReqBool(values, ui, "auto_save_on_edit")
+        autoClose := ReqBool(values, ui, "auto_save_on_close")
     } catch as err {
         OutputDebug("LoadCommittedPreferences rejected snapshot: " err.Message)
         G_ServerStatus := "Preferences unavailable"
@@ -2506,17 +2650,6 @@ ProjectCommittedTheme(theme) {
     return true
 }
 
-_ParseLanguageAck(response) {
-    parsed := JsonParse(response)
-    envelope := _ExtractConfigEnvelope(parsed)
-    if !envelope.Has("language") || !JsonIsString(envelope["language"])
-        throw ValueError("Missing acknowledged language")
-    lang := envelope["language"]
-    if !RegExMatch(lang, "^[a-z]{2,3}(-[a-z0-9]{2,8})*$") || lang == "und"
-        throw ValueError("Invalid acknowledged language")
-    return lang
-}
-
 SetLanguage(lang, notifyServer := true) {
     global G_Startup
     startup := 0
@@ -2524,12 +2657,9 @@ SetLanguage(lang, notifyServer := true) {
         startup := G_Startup
         startup.Stop()
     }
-    ok := false
-    try {
-        ok := CommitLanguage(lang, notifyServer)
-        return ok
-    } finally {
-        if IsObject(startup) && !ok
+    try return CommitLanguage(lang, notifyServer)
+    finally {
+        if IsObject(startup)
             G_Startup.Start()
     }
 
@@ -2543,9 +2673,14 @@ SetLanguage(lang, notifyServer := true) {
                 UpdateTrayMenu()
                 return false
             }
-            try lang := _ParseLanguageAck(response)
+            try lang := Trim(CommittedPrimitive(response, "language", '"[a-z]{2,3}(-[a-z0-9]{2,8})*"'), '"')
             catch as err {
                 OutputDebug("SetLanguage invalid ack: " err.Message)
+                G_ServerStatus := "Language acknowledgment invalid"
+                UpdateTrayMenu()
+                return false
+            }
+            if lang == "und" {
                 G_ServerStatus := "Language acknowledgment invalid"
                 UpdateTrayMenu()
                 return false
@@ -2988,14 +3123,40 @@ ExtractZidFromPath(pathOrZid) {
 
 BuildDeskBrowserUrl(sessionIdentifier, seqNum := 1) {
     global G_Theme
+    EncodePart(str) {
+        buf := Buffer(StrPut(str, "UTF-8") - 1)
+        StrPut(str, buf, "UTF-8")
+        out := ""
+        loop buf.Size {
+            b := NumGet(buf, A_Index - 1, "UChar")
+            if ((b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || b == 0x2D || b == 0x5F || b == 0x2E || b == 0x7E)
+                out .= Chr(b)
+            else
+                out .= Format("%{:02X}", b)
+        }
+        return out
+    }
     ep := ResolveControllerEndpoint()
-    return ep.baseUrl . "/?session_zid=" . UrlEncodeComponent(String(sessionIdentifier)) . "&seq_num=" . UrlEncodeComponent(String(seqNum)) . "&theme=" . UrlEncodeComponent(String(G_Theme))
+    return ep.baseUrl . "/?session_zid=" . EncodePart(String(sessionIdentifier)) . "&seq_num=" . EncodePart(String(seqNum)) . "&theme=" . EncodePart(String(G_Theme))
 }
 
 BuildVerifyLanguageUrl(sessionIdentifier) {
     global G_Theme
+    EncodePart(str) {
+        buf := Buffer(StrPut(str, "UTF-8") - 1)
+        StrPut(str, buf, "UTF-8")
+        out := ""
+        loop buf.Size {
+            b := NumGet(buf, A_Index - 1, "UChar")
+            if ((b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || b == 0x2D || b == 0x5F || b == 0x2E || b == 0x7E)
+                out .= Chr(b)
+            else
+                out .= Format("%{:02X}", b)
+        }
+        return out
+    }
     ep := ResolveControllerEndpoint()
-    return ep.baseUrl . "/verify-language?session_zid=" . UrlEncodeComponent(String(sessionIdentifier)) . "&theme=" . UrlEncodeComponent(String(G_Theme))
+    return ep.baseUrl . "/verify-language?session_zid=" . EncodePart(String(sessionIdentifier)) . "&theme=" . EncodePart(String(G_Theme))
 }
 
 LaunchBrowserTab(sourceText, textMode, presetZID := "") {

@@ -1,10 +1,15 @@
 ; Own one asynchronous, read-only preference request until startup resolves.
 class DeskStartup {
+    FormatHost(host) {
+        if (InStr(host, ":") && !InStr(host, "["))
+            return "[" host "]"
+        return host
+    }
+
     __New(host, port, token, timeoutMs, pollMs, onReady := 0) {
         if (timeoutMs < 100 || pollMs < 10 || pollMs > timeoutMs)
             throw ValueError("Invalid controller readiness timing")
-        formattedHost := (InStr(host, ":") && !InStr(host, "[")) ? "[" host "]" : host
-        this.url := "http://" formattedHost ":" port "/api/v1/config"
+        this.url := "http://" this.FormatHost(host) ":" port "/api/v1/config"
         this.token := token
         this.timeoutMs := timeoutMs
         this.pollMs := pollMs
@@ -97,31 +102,16 @@ class DeskStartup {
         request.Send()
     }
 
-    Receive() {
-        request := this.request
-        reqGen := this.requestGen
-        this.request := 0
-        if (reqGen != this.gen || this.phase != "waiting")
-            return
+    ReadResponse(request) {
         try {
-            status := request.Status
-            body := request.ResponseText
+            return { ok: true, status: request.Status, body: request.ResponseText }
         } catch as err {
             OutputDebug("Desk startup Receive COM error: " err.Message)
-            return
+            return { ok: false, status: 0, body: "" }
         }
-        if status == 503
-            return
-        if status != 200 {
-            this.Fail("Preferences unavailable (HTTP " status ")")
-            return
-        }
-        if !LoadCommittedPreferences(body) {
-            this.Fail("Preferences unavailable (invalid snapshot)")
-            return
-        }
-        SetTimer(this.timer, 0)
-        this.timer := 0
+    }
+
+    ApplyReady() {
         try {
             this.Project("Running")
             this.phase := "ready"
@@ -136,6 +126,28 @@ class DeskStartup {
             global G_ServerStatus := "Tray projection failed"
             try UpdateTrayMenu()
         }
+    }
+
+    Receive() {
+        request := this.request
+        reqGen := this.requestGen
+        this.request := 0
+        if (reqGen != this.gen || this.phase != "waiting")
+            return
+        resp := this.ReadResponse(request)
+        if !resp.ok || resp.status == 503
+            return
+        if resp.status != 200 {
+            this.Fail("Preferences unavailable (HTTP " resp.status ")")
+            return
+        }
+        if !LoadCommittedPreferences(resp.body) {
+            this.Fail("Preferences unavailable (invalid snapshot)")
+            return
+        }
+        SetTimer(this.timer, 0)
+        this.timer := 0
+        this.ApplyReady()
     }
 
     Fail(message) {
