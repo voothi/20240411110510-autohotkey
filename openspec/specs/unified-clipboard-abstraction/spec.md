@@ -1,3 +1,5 @@
+# unified-clipboard-abstraction Specification
+
 ## Purpose
 Provides a unified, layout-independent clipboard and selection copy trigger engine.
 ## Requirements

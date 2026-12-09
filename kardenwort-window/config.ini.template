@@ -1,6 +1,6 @@
 [Paths]
-; [CANONICAL] AutoHotkey is restricted to OS tray lifecycle control and hotkey text redirection to the browser/Controller.
-; Native AHK GUI window hosting, .update.js file-watcher polling, and child window cascading are [DEPRECATED].
+; Supported Reference Baseline: browser/Controller hosting and native AHK GUI hosting are both supported.
+; Native AHK GUI window hosting, .update.js file-watcher polling, and multi_window cascading remain supported modes.
 DeskPythonPath = ../../20260629183335-kardenwort-desk/venv/Scripts/python.exe
 DeskScriptPath = ../../20260629183335-kardenwort-desk/kardenwort_desk.py
 
@@ -8,23 +8,23 @@ DeskScriptPath = ../../20260629183335-kardenwort-desk/kardenwort_desk.py
 ; Static tray/controller readiness policy; mutable preferences remain in SQLite.
 ControllerStartupTimeoutMs = 30000
 ControllerStartupPollMs = 250
-; [DEPRECATED] Canonical authority is SQLite preferences via /api/v1/config (no INI fallback).
+; Runtime authority is SQLite preferences via /api/v1/config (backend kardenwort-desk/config.ini [settings] default_language).
 DefaultLanguage = en
-; [DEPRECATED] Legacy file-watcher interval for native AHK GUI (.update.js polling). Canonical mode uses browser SSE.
+; File-watcher polling interval (ms) for native AHK GUI (.update.js updates); browser host uses SSE.
 FileWatcherIntervalMs = 1000
 MultiTapTimeout = 300
-; [DEPRECATED] Canonical location is kardenwort-desk/config.ini [rendering] or [ui] default_zoom
+; Fallback zoom percentage when backend config is absent; backend kardenwort-desk/config.ini [rendering] default_zoom takes precedence.
 DefaultZoom = 150
-; [DEPRECATED] Canonical location is kardenwort-desk/config.ini [ui] theme
+; Fallback UI theme when backend config is absent; backend kardenwort-desk/config.ini [ui] theme takes precedence.
 Theme = dark
 ; Set to 1 to auto-reload UI when backend TSV changes, or 0 to show an Update button instead
-; [DEPRECATED] Canonical location is kardenwort-desk/config.ini [rendering] auto_inject_updates
+; Backend kardenwort-desk/config.ini [rendering] auto_inject_updates takes precedence when present.
 AutoUpdate = 0
 ; Maximum number of seconds to suppress the Update button while waiting for a background task to finish saving its Javascript update payload.
-; [DEPRECATED] Legacy .update.js grace period for native AHK GUI.
+; Supported .update.js grace period for native AHK GUI mode.
 AutoInjectGracePeriodSec = 10
 ; Maximum age difference (in seconds) between the TSV file and the Javascript update payload to consider them part of the same background update.
-; [DEPRECATED] Legacy .update.js file-age threshold for native AHK GUI.
+; Supported .update.js file-age threshold for native AHK GUI mode.
 AutoInjectMaxFileAgeDiffSec = 30
 ; Set to 1 to show information windows (e.g. successful export), or 0 to hide them
 ; Set to 1 to enable the hover-highlight MVP overlay, or 0 to disable it
@@ -35,18 +35,18 @@ HoverHighlightMvpBookmarks = 3
 HoverHighlightMvpRainbow = 1
 ; Maximum source-word index distance allowed between parts of a split/separable verb construct
 ; SplitGapLimit = 60
-; [DEPRECATED] Canonical location is kardenwort-desk/config.ini [ui] auto_save_on_edit
+; Fallback when backend config is absent; backend kardenwort-desk/config.ini [ui] auto_save_on_edit takes precedence.
 AutoSaveOnEdit = 0
-; [DEPRECATED] Canonical location is kardenwort-desk/config.ini [ui] auto_save_on_close
+; Fallback when backend config is absent; backend kardenwort-desk/config.ini [ui] auto_save_on_close takes precedence.
 AutoSaveOnClose = 1
 ; Set to 1 to close all single-sentence child windows when closing the parent window, or 0 to keep them open
-; [DEPRECATED] Legacy multi_window child window lifecycle setting. Canonical mode uses delivery_mode = container.
+; Supported multi_window child window lifecycle setting (container mode uses in-page tabs).
 CloseDescendantsOnParentClose = 1
 ; Set to 1 to automatically close existing window when launching new text without prompting, or 0 to prompt
-; [DEPRECATED] Legacy native AHK GUI window prompt setting.
+; Supported native AHK GUI window prompt setting.
 AutoCloseOnNewLaunch = 0
 ; Set to 1 to cascade restored batch windows diagonally, or 0 to stack cleanly at base position
-; [DEPRECATED] Legacy multi_window cascading setting. Canonical mode uses delivery_mode = container.
+; Supported multi_window cascading setting (container mode uses in-page tabs).
 CascadeBatchWindows = 1
 
 [Hotkey]
@@ -63,8 +63,8 @@ en = English
 de = German
 
 [Window]
-; [DEPRECATED] Native AHK GUI window geometry is deprecated; canonical UI host is launch_in_browser = true in kardenwort-desk/config.ini.
-; [DEPRECATED] Canonical location is kardenwort-desk/config.ini [ui] launch_in_browser
+; Supported native AHK GUI window geometry (used when launch_in_browser = false / LaunchInBrowser = 0).
+; Host mode override fallback; backend kardenwort-desk/config.ini [ui] launch_in_browser takes precedence when present.
 LaunchInBrowser = 0
 X = Center
 Y = 36

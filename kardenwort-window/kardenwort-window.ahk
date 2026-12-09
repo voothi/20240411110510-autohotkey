@@ -1927,6 +1927,7 @@ global G_StartupPollMs := 250
 global G_DeliveryMode := "container"
 global G_WebTabMode := "container"
 global G_RestartTimer := 0
+global G_RestartTimerGen := 0
 global G_LastControllerError := ""
 
 ExtractParentDir(filePath) {
@@ -2062,6 +2063,17 @@ SendControllerRequest(endpoint, payloadJson, &responseJson, timeoutSec := 3, met
     return false
 }
 
+_ParseOptionalSplitGapLimit(rawVal) {
+    clean := Trim(StripIniComment(String(rawVal)))
+    if (clean == "")
+        return ""
+    if (!RegExMatch(clean, "^\d+$")) {
+        OutputDebug("Ignoring invalid SplitGapLimit value: " SanitizeDiagnostic(clean))
+        return ""
+    }
+    return Integer(clean)
+}
+
 FetchHtmlViaHttp(targetLang, zid, textMode, sourceText, tsvPath, seqNum, isBypass, &outB64, &errJSON, &outChildren := []) {
     outChildren := []
     global G_Theme, G_DefaultZoom, G_SplitGapLimit, G_WindowCount
@@ -2071,7 +2083,7 @@ FetchHtmlViaHttp(targetLang, zid, textMode, sourceText, tsvPath, seqNum, isBypas
     }
     ep := ResolveControllerEndpoint()
     url := ep.baseUrl . "/api/v1/render"
-    gapLimit := (IsSet(G_SplitGapLimit) && Trim(String(G_SplitGapLimit)) != "") ? Integer(StripIniComment(G_SplitGapLimit)) : 60
+    gapLimit := IsSet(G_SplitGapLimit) ? _ParseOptionalSplitGapLimit(G_SplitGapLimit) : ""
 
     payload := "{"
         . '"session_zid": ' JSON_Stringify(zid)
@@ -2081,7 +2093,7 @@ FetchHtmlViaHttp(targetLang, zid, textMode, sourceText, tsvPath, seqNum, isBypas
         . ', "theme": ' JSON_Stringify(G_Theme)
         . ', "zoom": ' JSON_Stringify(G_DefaultZoom)
         . ', "seq_num": ' (seqNum ? seqNum : 1)
-        . ', "split_gap_limit": ' gapLimit
+        . (gapLimit is Integer ? ', "split_gap_limit": ' gapLimit : '')
         . ', "bypass_lang_check": ' (isBypass ? "true" : "false")
         . (tsvPath != "" ? ', "tsv": ' JSON_Stringify(tsvPath) : '')
         . (sourceText != "" ? ', "text": ' JSON_Stringify(sourceText) : '')
@@ -2210,21 +2222,26 @@ EnsureControllerProcess() {
     return true
 }
 
-CancelPendingRestart() {
-    global G_RestartTimer
+CancelPendingRestart(expectedGen := 0) {
+    global G_RestartTimer, G_RestartTimerGen
+    currentGen := IsSet(G_RestartTimerGen) ? G_RestartTimerGen : 0
+    if (expectedGen > 0 && currentGen != expectedGen) {
+        return
+    }
     if (IsSet(G_RestartTimer) && IsObject(G_RestartTimer)) {
         SetTimer(G_RestartTimer, 0)
     }
     G_RestartTimer := 0
+    G_RestartTimerGen := 0
 }
 
 _IsProcessAlive(pid) {
     return (pid && ProcessExist(pid)) ? true : false
 }
 
-_FinishRestartStatus(statusText) {
+_FinishRestartStatus(statusText, expectedGen := 0) {
     global G_ServerStatus
-    CancelPendingRestart()
+    CancelPendingRestart(expectedGen)
     G_ServerStatus := statusText
     UpdateTrayMenu()
 }
@@ -2286,8 +2303,9 @@ CompleteStartupInitialization() {
 }
 
 RestartServerProcess() {
-    global G_ServerEnabled, G_ServerPID, G_ServerStatus, G_StartupGen, G_RestartTimer
+    global G_ServerEnabled, G_ServerPID, G_ServerStatus, G_StartupGen, G_RestartTimer, G_RestartTimerGen
     StopStartupReadiness()
+    restartGen := G_StartupGen
     LoadServerConfig()
     if (!G_ServerEnabled) {
         G_ServerStatus := "Disabled"
@@ -2304,14 +2322,17 @@ RestartServerProcess() {
             try Run('taskkill /F /PID ' . oldPid, , "Hide")
         }
     }
+    if (restartGen != G_StartupGen) {
+        return
+    }
 
     G_ServerPID := 0
     G_ServerStatus := "Restarting..."
     UpdateTrayMenu()
 
     ; Generation-owned asynchronous port-release polling (up to 30s, non-blocking)
-    restartGen := G_StartupGen
     deadline := DllCall("GetTickCount64", "UInt64") + 30000
+    G_RestartTimerGen := restartGen
     G_RestartTimer := PollRestartPortRelease.Bind(restartGen, ep.baseUrl, deadline, oldPid)
     SetTimer(G_RestartTimer, 250)
 }
@@ -2319,25 +2340,25 @@ RestartServerProcess() {
 PollRestartPortRelease(restartGen, baseUrl, deadline, oldPid := 0) {
     global G_StartupGen, G_ServerEnabled
     if (restartGen != G_StartupGen) {
-        CancelPendingRestart()
+        CancelPendingRestart(restartGen)
         return
     }
     if (!G_ServerEnabled) {
-        _FinishRestartStatus("Disabled")
+        _FinishRestartStatus("Disabled", restartGen)
         return
     }
     healthy := CheckServerHealth(baseUrl)
     if (restartGen != G_StartupGen) {
-        CancelPendingRestart()
+        CancelPendingRestart(restartGen)
         return
     }
     if (!healthy && !_IsProcessAlive(oldPid)) {
-        CancelPendingRestart()
+        CancelPendingRestart(restartGen)
         StartServerProcess()
         return
     }
     if (DllCall("GetTickCount64", "UInt64") >= deadline) {
-        _FinishRestartStatus("Restart failed (port still busy)")
+        _FinishRestartStatus("Restart failed (port still busy)", restartGen)
     }
 }
 
@@ -2543,10 +2564,15 @@ _ParseCommittedLanguageAck(response) {
 LoadCommittedPreferences(response?) {
     global G_CurrentLang, G_DefaultLanguage, G_AutoUpdate, G_AutoSave, G_AutoSaveOnClose
     global G_DefaultZoom, G_Theme, G_GuiBgColor, G_GuiTextColor, G_DwmDark, G_ServerStatus
+    global G_LastControllerError
     if !IsSet(response) {
         response := ""
         if !SendControllerRequest("/api/v1/config", "", &response, 2, "GET") {
-            G_ServerStatus := "Preferences unavailable"
+            errDetail := (IsSet(G_LastControllerError) && G_LastControllerError != "") ? SanitizeDiagnostic(G_LastControllerError) : ""
+            if (StrLen(errDetail) > 120)
+                errDetail := SubStr(errDetail, 1, 117) . "..."
+            G_ServerStatus := errDetail != "" ? "Preferences unavailable (" . errDetail . ")" : "Preferences unavailable"
+            OutputDebug("LoadCommittedPreferences failed: " G_ServerStatus)
             return false
         }
     }
@@ -2611,12 +2637,16 @@ SetLanguage(lang, notifyServer := true) {
     }
 
     CommitLanguage(lang, notifyServer) {
-        global G_CurrentLang, G_DefaultLanguage, G_ServerStatus, G_Startup
+        global G_CurrentLang, G_DefaultLanguage, G_ServerStatus, G_Startup, G_LastControllerError
         if (notifyServer) {
             response := ""
             payload := '{"language": ' JSON_Stringify(lang) '}'
             if !SendControllerRequest("/api/v1/set-language", payload, &response, 2) {
-                G_ServerStatus := "Language not saved"
+                errDetail := (IsSet(G_LastControllerError) && G_LastControllerError != "") ? SanitizeDiagnostic(G_LastControllerError) : ""
+                if (StrLen(errDetail) > 120)
+                    errDetail := SubStr(errDetail, 1, 117) . "..."
+                G_ServerStatus := errDetail != "" ? "Language not saved (" . errDetail . ")" : "Language not saved"
+                OutputDebug("SetLanguage failed: " G_ServerStatus)
                 UpdateTrayMenu()
                 return false
             }
@@ -3532,18 +3562,25 @@ StopNativeSelectionSubscription(guiObj) {
 }
 
 OnAhkCall(guiObj, action, value) {
+    global G_LastControllerError
     if (action == "get_shared_selection") {
         if (SendControllerRequest("/internal/selection", value, &response, 2)) {
             return response
         }
-        return '{"ok":false,"error":"Selection synchronization unavailable"}'
+        errDetail := (IsSet(G_LastControllerError) && G_LastControllerError != "") ? SanitizeDiagnostic(G_LastControllerError) : ""
+        errMsg := errDetail != "" ? "Selection synchronization unavailable (" . errDetail . ")" : "Selection synchronization unavailable"
+        OutputDebug("OnAhkCall get_shared_selection failed: " errMsg)
+        return '{"ok":false,"error":' . JSON_Stringify(errMsg) . '}'
     }
 
     if (action == "persist_selection") {
         if (SendControllerRequest("/session/save", value, &response, 2)) {
             return response
         }
-        return '{"ok":false,"error":"Selection persistence failed; changes retained"}'
+        errDetail := (IsSet(G_LastControllerError) && G_LastControllerError != "") ? SanitizeDiagnostic(G_LastControllerError) : ""
+        errMsg := errDetail != "" ? "Selection persistence failed; changes retained (" . errDetail . ")" : "Selection persistence failed; changes retained"
+        OutputDebug("OnAhkCall persist_selection failed: " errMsg)
+        return '{"ok":false,"error":' . JSON_Stringify(errMsg) . '}'
     }
 
     if (action == "close") {

@@ -108,3 +108,5 @@ kardenwort-window/tests/ahk_out.txt
 kardenwort-window/tests/ahk_err.txt
 kardenwort-window/tests/test_fsm_headless_results.txt
 kardenwort-window/tests/phase4_test_results.txt
+__pycache__/
+*.pyc

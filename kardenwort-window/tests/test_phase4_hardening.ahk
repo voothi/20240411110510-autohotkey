@@ -210,7 +210,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 ready_path = sys.argv[1]
-state = {"health_ok": True, "render_mode": "default", "last_render": "", "shutdown_hits": 0}
+state = {"health_ok": True, "render_mode": "default", "last_render": "", "shutdown_hits": 0, "force_403": False}
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -225,6 +225,13 @@ class Handler(BaseHTTPRequestHandler):
         if p.path == "/__set_health":
             state["health_ok"] = qs.get("ok", ["1"])[0] == "1"
             self._send(200, "ok")
+            return
+        if p.path == "/__set_force_403":
+            state["force_403"] = qs.get("on", ["0"])[0] == "1"
+            self._send(200, "ok")
+            return
+        if p.path == "/api/v1/config" and state["force_403"]:
+            self._send(403, json.dumps({"status": "error", "error_code": "TOKEN_NOT_CONFIGURED", "message": "API token not configured"}))
             return
         if p.path == "/__set_render_mode":
             state["render_mode"] = qs.get("mode", ["default"])[0]
@@ -244,6 +251,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, "{\"ok\":true}")
             return
         if p.path == "/api/v1/test-403":
+            self._send(403, json.dumps({"status": "error", "error_code": "TOKEN_NOT_CONFIGURED", "message": "API token not configured"}))
+            return
+        if p.path in ("/api/v1/set-language", "/session/save") and state["force_403"]:
             self._send(403, json.dumps({"status": "error", "error_code": "TOKEN_NOT_CONFIGURED", "message": "API token not configured"}))
             return
         if p.path == "/api/v1/render":
@@ -612,6 +622,115 @@ G_CapturedRuns := []
 OpenAdminPanel()
 Check(G_CapturedRuns.Length == 1 && G_CapturedRuns[1].target == "http://[::1]:18335/admin" && !InStr(G_CapturedRuns[1].target, "token=") && !InStr(G_CapturedRuns[1].target, "secret123"), "OpenAdminPanel opens token-free bracketed IPv6 URL")
 G_ServerHost := "127.0.0.1"
+
+; ===================================================================================
+; Post-Stabilization Regression Tests (20261209200803)
+; ===================================================================================
+
+; 22. Generation-scoped restart timer cancellation
+liveRestartCb := () => 0
+G_StartupGen := 2
+G_RestartTimerGen := 2
+G_RestartTimer := liveRestartCb
+SetTimer(liveRestartCb, 60000)
+CancelPendingRestart(1)
+Check(IsObject(G_RestartTimer) && G_RestartTimer == liveRestartCb && G_RestartTimerGen == 2, "CancelPendingRestart(1) does not cancel live timer owned by generation 2")
+PollRestartPortRelease(1, "http://127.0.0.1:" G_Phase4V4Port, DllCall("GetTickCount64", "UInt64") + 5000, 0)
+Check(IsObject(G_RestartTimer) && G_RestartTimer == liveRestartCb && G_RestartTimerGen == 2, "Stale PollRestartPortRelease(1) leaves generation 2 timer intact")
+CancelPendingRestart(2)
+Check(!IsObject(G_RestartTimer) && G_RestartTimer == 0 && G_RestartTimerGen == 0, "CancelPendingRestart(2) cancels matching generation 2 timer")
+G_RestartTimerGen := 3
+G_RestartTimer := liveRestartCb
+SetTimer(liveRestartCb, 60000)
+CancelPendingRestart()
+Check(!IsObject(G_RestartTimer) && G_RestartTimer == 0 && G_RestartTimerGen == 0, "Unconditional CancelPendingRestart() cancels active timer regardless of generation")
+
+; 23. Comment-safe _ParseOptionalSplitGapLimit and FetchHtmlViaHttp handling
+gapCommentThrew := false
+gapCommentVal := "unset"
+try gapCommentVal := _ParseOptionalSplitGapLimit("; default")
+catch {
+    gapCommentThrew := true
+}
+Check(!gapCommentThrew && gapCommentVal == "", "_ParseOptionalSplitGapLimit returns empty string for comment-only value without throwing")
+Check(_ParseOptionalSplitGapLimit("   `; comment only") == "", "_ParseOptionalSplitGapLimit returns empty string for whitespace + comment")
+Check(_ParseOptionalSplitGapLimit("") == "", "_ParseOptionalSplitGapLimit returns empty string for empty input")
+Check(_ParseOptionalSplitGapLimit("not-a-number") == "", "_ParseOptionalSplitGapLimit returns empty string for non-numeric input")
+gapZeroVal := _ParseOptionalSplitGapLimit("0")
+Check(gapZeroVal == 0 && Type(gapZeroVal) == "Integer", "_ParseOptionalSplitGapLimit preserves string 0 as integer 0")
+gapInlineVal := _ParseOptionalSplitGapLimit("45 `; inline comment")
+Check(gapInlineVal == 45 && Type(gapInlineVal) == "Integer", "_ParseOptionalSplitGapLimit strips inline comment from integer value")
+
+G_ServerHost := "127.0.0.1"
+G_ServerPort := G_Phase4V4Port
+G_ControllerPort := G_Phase4V4Port
+G_SplitGapLimit := "; default"
+outB64Comment := "", errJSONComment := "", outChildrenComment := []
+commentFetchThrew := false
+rcComment := -999
+try rcComment := FetchHtmlViaHttp("de", "20261209000003", "multi", "Haus", "", 1, false, &outB64Comment, &errJSONComment, &outChildrenComment)
+catch {
+    commentFetchThrew := true
+}
+Check(!commentFetchThrew && rcComment == 0, "FetchHtmlViaHttp handles comment-only G_SplitGapLimit without throwing ValueError")
+lastRenderCommentResp := HttpSimpleRequest("GET", "http://127.0.0.1:" G_Phase4V4Port "/__last_render")
+lastRenderCommentObj := JsonParse(lastRenderCommentResp.text)
+Check(!lastRenderCommentObj.Has("split_gap_limit"), "FetchHtmlViaHttp omits split_gap_limit when G_SplitGapLimit is comment-only")
+G_SplitGapLimit := "60"
+
+; 24. SendControllerRequest caller error surfacing (LoadCommittedPreferences, SetLanguage, OnAhkCall persist_selection)
+G_ServerHost := "127.0.0.1"
+G_ServerPort := G_Phase4V4Port
+G_ControllerPort := G_Phase4V4Port
+G_ServerApiKey := "super-secret-token"
+HttpSimpleRequest("GET", "http://127.0.0.1:" G_Phase4V4Port "/__set_force_403?on=1")
+
+G_ServerStatus := "Running"
+okLoad403 := LoadCommittedPreferences()
+Check(!okLoad403 && InStr(G_ServerStatus, "Preferences unavailable") && InStr(G_ServerStatus, "403") && InStr(G_ServerStatus, "TOKEN_NOT_CONFIGURED"), "LoadCommittedPreferences surfaces sanitized HTTP 403 diagnostic in G_ServerStatus")
+Check(!InStr(G_ServerStatus, "super-secret-token"), "LoadCommittedPreferences diagnostic does not leak API key")
+
+G_ServerStatus := "Running"
+okLang403 := SetLanguage("de")
+Check(!okLang403 && InStr(G_ServerStatus, "Language not saved") && InStr(G_ServerStatus, "403") && InStr(G_ServerStatus, "TOKEN_NOT_CONFIGURED"), "SetLanguage surfaces sanitized HTTP 403 diagnostic in G_ServerStatus")
+trayLangStatus := GetTrayMenuText(1)
+Check(InStr(trayLangStatus, "403") && InStr(trayLangStatus, "TOKEN_NOT_CONFIGURED") && !InStr(trayLangStatus, "super-secret-token"), "SetLanguage updates tray menu with sanitized diagnostic without leaking API key")
+
+persistResp403 := OnAhkCall({}, "persist_selection", '{"session_zid":"20261209000001","deltas":[]}')
+persistObj403 := JsonParse(persistResp403)
+Check(JsonIsBool(persistObj403["ok"]) && persistObj403["ok"].value == false && InStr(persistObj403["error"], "changes retained") && InStr(persistObj403["error"], "403") && InStr(persistObj403["error"], "TOKEN_NOT_CONFIGURED"), "OnAhkCall persist_selection surfaces sanitized HTTP 403 diagnostic in structured JSON error")
+Check(!InStr(persistObj403["error"], "super-secret-token"), "OnAhkCall persist_selection diagnostic does not leak API key")
+
+HttpSimpleRequest("GET", "http://127.0.0.1:" G_Phase4V4Port "/__set_force_403?on=0")
+
+G_ControllerPort := 1
+G_ServerPort := 1
+persistRespUnreach := OnAhkCall({}, "persist_selection", "{}")
+persistObjUnreach := JsonParse(persistRespUnreach)
+Check(JsonIsBool(persistObjUnreach["ok"]) && persistObjUnreach["ok"].value == false && InStr(persistObjUnreach["error"], "changes retained") && InStr(persistObjUnreach["error"], "Transport error:") && !InStr(persistObjUnreach["error"], "super-secret-token"), "OnAhkCall persist_selection surfaces sanitized transport error in valid JSON")
+G_ServerPort := G_Phase4V4Port
+G_ControllerPort := G_Phase4V4Port
+
+; 25. Deprecation-free AHK config and template with 1:1 section/key parity
+ExtractIniKeySignature(iniText) {
+    sig := ""
+    for rawLine in StrSplit(iniText, "`n", "`r") {
+        line := Trim(rawLine)
+        if (line == "" || SubStr(line, 1, 1) == ";")
+            continue
+        if (SubStr(line, 1, 1) == "[" && SubStr(line, -1) == "]") {
+            sig .= line "`n"
+        } else if (eqPos := InStr(line, "=")) {
+            sig .= Trim(SubStr(line, 1, eqPos - 1)) "`n"
+        }
+    }
+    return sig
+}
+liveCfgText := FileRead(A_ScriptDir "\..\config.ini", "UTF-8")
+tmplCfgText := FileRead(A_ScriptDir "\..\config.ini.template", "UTF-8")
+Check(!RegExMatch(liveCfgText, "i)deprecat") && !RegExMatch(liveCfgText, "i)frozen\s*/\s*maintenance-only"), "kardenwort-window/config.ini contains zero deprecation or frozen markers")
+Check(!RegExMatch(tmplCfgText, "i)deprecat") && !RegExMatch(tmplCfgText, "i)frozen\s*/\s*maintenance-only"), "kardenwort-window/config.ini.template contains zero deprecation or frozen markers")
+Check(ExtractIniKeySignature(liveCfgText) == ExtractIniKeySignature(tmplCfgText) && ExtractIniKeySignature(liveCfgText) != "", "kardenwort-window/config.ini and config.ini.template maintain 1:1 section/key parity")
 
 FileAppend("SUMMARY: passed=" passed " failed=" failed "`n", outFile)
 ExitApp(failed > 0 ? 1 : 0)
