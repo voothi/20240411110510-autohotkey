@@ -13,15 +13,38 @@ global G_AutoUpdate := 0
 global G_AutoSave := 0
 global G_AutoSaveOnClose := 0
 global G_ServerStatus := "Running"
+global G_DeliveryMode := "container"
+global G_WebTabMode := "container"
 global langCodes := []
+global G_CapturedRuns := []
+global G_CapturedMsgBoxes := []
 
 #Include "..\..\Lib\B64Util.ahk"
 #Include "..\kardenwort-window.ahk"
+#Include "mock_gui.ahk"
+
+Run(target, workingDir := "", options := "", &outputVarPID?) {
+    global G_CapturedRuns
+    G_CapturedRuns.Push({ target: target, workingDir: workingDir, options: options })
+    if IsSetRef(&outputVarPID)
+        outputVarPID := 0
+}
+
+MsgBox(text := "", title := "", options := "") {
+    global G_CapturedMsgBoxes
+    G_CapturedMsgBoxes.Push({ text: text, title: title, options: options })
+    return "OK"
+}
+
+TrayTip(text := "", title := "", options := "") {
+}
 
 global passed := 0
 global failed := 0
 outFile := A_ScriptDir "\phase4_test_results.txt"
 try FileDelete(outFile)
+SetTimer(() => (FileAppend("FAIL: Phase4 test watchdog timeout`n", outFile), ExitApp(2)), -30000)
+OnError((err, mode) => (FileAppend("FAIL: Unhandled AHK error: " err.Message " (line " err.Line ")`n", outFile), ExitApp(2)))
 
 Check(cond, msg) {
     global passed, failed, outFile
@@ -116,6 +139,479 @@ Check(comSafe && ds.phase == "waiting", "DeskStartup.Receive catches COM error a
 ; 6. CycleLanguage guards empty langCodes
 langCodes := []
 Check(CycleLanguage() == false, "CycleLanguage returns false on empty langCodes")
+
+; ===================================================================================
+; Phase 1 Reproductions (20261208095804)
+; ===================================================================================
+
+global G_Phase4TempDirs := []
+global G_Phase4ServerPid := 0
+global G_Phase4ServerPy := ""
+global G_Phase4ReadyFile := ""
+global G_Phase4V4Port := 0
+global G_Phase4V6Port := 0
+
+RegisterPhase4TempDir(dirPath) {
+    global G_Phase4TempDirs
+    try DirCreate(dirPath)
+    G_Phase4TempDirs.Push(dirPath)
+    return dirPath
+}
+
+HttpSimpleRequest(method, url, body := "", timeoutMs := 2000) {
+    http := ComObject("WinHttp.WinHttpRequest.5.1")
+    http.Open(method, url, false)
+    http.SetTimeouts(1000, 1000, timeoutMs, timeoutMs)
+    if (body != "") {
+        http.SetRequestHeader("Content-Type", "application/json; charset=utf-8")
+        http.Send(body)
+    } else {
+        http.Send()
+    }
+    return { status: http.Status, text: http.ResponseText }
+}
+
+GetTrayMenuText(pos) {
+    buf := Buffer(512, 0)
+    DllCall("GetMenuStringW", "Ptr", A_TrayMenu.Handle, "UInt", pos, "Ptr", buf, "Int", 256, "UInt", 0x400)
+    return StrGet(buf)
+}
+
+CleanupPhase4Harness(*) {
+    global G_Phase4V4Port, G_Phase4ServerPid, G_Phase4ServerPy, G_Phase4ReadyFile, G_Phase4TempDirs
+    if (G_Phase4V4Port) {
+        try HttpSimpleRequest("POST", "http://127.0.0.1:" G_Phase4V4Port "/__quit", "", 500)
+    }
+    if (G_Phase4ServerPid) {
+        try ProcessClose(G_Phase4ServerPid)
+    }
+    if (G_Phase4ServerPy != "")
+        try FileDelete(G_Phase4ServerPy)
+    if (G_Phase4ReadyFile != "")
+        try FileDelete(G_Phase4ReadyFile)
+    for d in G_Phase4TempDirs {
+        try DirDelete(d, true)
+    }
+}
+OnExit(CleanupPhase4Harness)
+
+StartPhase4DualStackServer() {
+    global G_Phase4ServerPid, G_Phase4ServerPy, G_Phase4ReadyFile, G_Phase4V4Port, G_Phase4V6Port
+    stamp := A_TickCount "_" DllCall("GetCurrentProcessId")
+    G_Phase4ServerPy := A_Temp "\karden_p4_srv_" stamp ".py"
+    G_Phase4ReadyFile := A_Temp "\karden_p4_ready_" stamp ".txt"
+    try FileDelete(G_Phase4ServerPy)
+    try FileDelete(G_Phase4ReadyFile)
+
+    serverCode := '
+(LTrim0 `
+import json, os, socket, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+ready_path = sys.argv[1]
+state = {"health_ok": True, "render_mode": "default", "last_render": "", "shutdown_hits": 0}
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        p = urlparse(self.path)
+        qs = parse_qs(p.query)
+        if p.path == "/api/v1/health":
+            if state["health_ok"]:
+                self._send(200, "{\"ok\":true}")
+            else:
+                self._send(503, "{\"ok\":false}")
+            return
+        if p.path == "/__set_health":
+            state["health_ok"] = qs.get("ok", ["1"])[0] == "1"
+            self._send(200, "ok")
+            return
+        if p.path == "/__set_render_mode":
+            state["render_mode"] = qs.get("mode", ["default"])[0]
+            self._send(200, "ok")
+            return
+        if p.path == "/__last_render":
+            self._send(200, state["last_render"])
+            return
+        self._send(404, "not found")
+
+    def do_POST(self):
+        p = urlparse(self.path)
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
+        if p.path == "/api/v1/shutdown":
+            state["shutdown_hits"] += 1
+            self._send(200, "{\"ok\":true}")
+            return
+        if p.path == "/api/v1/test-403":
+            self._send(403, json.dumps({"status": "error", "error_code": "TOKEN_NOT_CONFIGURED", "message": "API token not configured"}))
+            return
+        if p.path == "/api/v1/render":
+            state["last_render"] = raw
+            if state["render_mode"] == "html_decoy":
+                payload = {"status": "success", "html": "{\"children\":[\"fake\"]}", "children": ["--restore", "real.tsv"]}
+            else:
+                payload = {"status": "success", "html_b64": "PGgxPiJjaGlsZHJlbiI6WyJmYWtlIl08L2gxPg==", "children": ["--restore", "C:\\tmp\\dir[1]\\file]name\u00e4.tsv"]}
+            self._send(200, json.dumps(payload, ensure_ascii=True))
+            return
+        if p.path == "/__quit":
+            self._send(200, "bye")
+            threading.Timer(0.05, os._exit, [0]).start()
+            return
+        self._send(404, "not found")
+
+    def _send(self, code, body):
+        data = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        return
+
+class IPv6Server(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+threading.Timer(45.0, os._exit, [0]).start()
+s4 = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+s6 = IPv6Server(("::1", 0), Handler)
+t4 = threading.Thread(target=s4.serve_forever, daemon=True)
+t6 = threading.Thread(target=s6.serve_forever, daemon=True)
+t4.start()
+t6.start()
+tmp_path = ready_path + ".tmp"
+with open(tmp_path, "w", encoding="utf-8") as fh:
+    fh.write(f"{os.getpid()}\n{s4.server_port}\n{s6.server_port}\n")
+os.replace(tmp_path, ready_path)
+t4.join()
+)'
+
+    FileAppend(serverCode, G_Phase4ServerPy, "UTF-8-RAW")
+    shell := ComObject("WScript.Shell")
+    shell.Run('python "' G_Phase4ServerPy '" "' G_Phase4ReadyFile '"', 0, false)
+
+    deadline := DllCall("GetTickCount64", "UInt64") + 10000
+    while (DllCall("GetTickCount64", "UInt64") < deadline) {
+        if FileExist(G_Phase4ReadyFile) {
+            rawReady := Trim(FileRead(G_Phase4ReadyFile, "UTF-8"), " `t`r`n")
+            lines := StrSplit(rawReady, "`n", "`r")
+            if (lines.Length >= 3) {
+                G_Phase4ServerPid := Integer(lines[1])
+                G_Phase4V4Port := Integer(lines[2])
+                G_Phase4V6Port := Integer(lines[3])
+                return true
+            }
+        }
+        DllCall("Sleep", "UInt", 10)
+    }
+    return false
+}
+
+serverStarted := StartPhase4DualStackServer()
+Check(serverStarted && G_Phase4V4Port > 0 && G_Phase4V6Port > 0, "Dual-stack local test HTTP server started")
+if (!serverStarted) {
+    FileAppend("SUMMARY: passed=" passed " failed=" failed "`n", outFile)
+    ExitApp(1)
+}
+
+ahkSrc := FileRead(A_ScriptDir "\..\kardenwort-window.ahk", "UTF-8")
+jsonParserSrc := FileRead(A_ScriptDir "\..\..\Lib\JsonParser.ahk", "UTF-8")
+
+; 7. LoadServerConfig preserving G_DeliveryMode/G_WebTabMode and stripping inline ; comments
+tmpCfgDir := RegisterPhase4TempDir(A_Temp "\karden_p4_cfg_" A_TickCount "_" DllCall("GetCurrentProcessId"))
+cfgText := "
+(LTrim
+[server]
+enabled = true ; inline enabled comment
+host = ::1 ; ipv6 loopback comment
+port = 18336 ; port comment
+controller_port = 18335 ; controller port comment
+api_key = tok123 ; api key comment
+[sentences_mode]
+delivery_mode = multi_window ; delivery comment
+web_tab_mode = container ; overridden by delivery_mode
+)"
+FileAppend(cfgText, tmpCfgDir "\config.ini", "UTF-8-RAW")
+savedDeskScriptPath := G_DeskScriptPath
+G_DeskScriptPath := tmpCfgDir "\kardenwort_desk.py"
+G_DeliveryMode := "container"
+G_WebTabMode := "container"
+G_ServerEnabled := false
+G_ServerHost := "127.0.0.1"
+G_ServerPort := 1
+G_ControllerPort := 1
+G_ServerApiKey := ""
+LoadServerConfig()
+Check(G_DeliveryMode == "multi_window", "LoadServerConfig preserves global G_DeliveryMode")
+Check(G_WebTabMode == "tabs", "LoadServerConfig preserves global G_WebTabMode")
+Check(G_ServerEnabled == true, "LoadServerConfig strips inline comment from enabled")
+Check(G_ServerHost == "::1", "LoadServerConfig strips inline comment from host")
+Check(G_ServerApiKey == "tok123", "LoadServerConfig strips inline comment from api_key")
+epCfgOk := false
+epCfgPort := 0
+epCfgBase := ""
+try {
+    epCfg := ResolveControllerEndpoint()
+    epCfgPort := epCfg.port
+    epCfgBase := epCfg.baseUrl
+    epCfgOk := true
+} catch {
+    epCfgOk := false
+}
+Check(epCfgOk && epCfgPort == 18335 && epCfgBase == "http://[::1]:18335", "LoadServerConfig strips inline comments from ports so ResolveControllerEndpoint succeeds")
+
+tmpCfgDir2 := RegisterPhase4TempDir(A_Temp "\karden_p4_cfg2_" A_TickCount "_" DllCall("GetCurrentProcessId"))
+cfgText2 := "
+(LTrim
+[server]
+enabled = true ; enabled
+[sentences_mode]
+web_tab_mode = tabs ; legacy tabs comment
+)"
+FileAppend(cfgText2, tmpCfgDir2 "\config.ini", "UTF-8-RAW")
+G_DeskScriptPath := tmpCfgDir2 "\kardenwort_desk.py"
+G_DeliveryMode := "container"
+G_WebTabMode := "container"
+LoadServerConfig()
+Check(G_DeliveryMode == "multi_window" && G_WebTabMode == "tabs", "LoadServerConfig derives multi_window/tabs from web_tab_mode with inline comment")
+G_DeskScriptPath := savedDeskScriptPath
+G_ServerHost := "127.0.0.1"
+G_ServerPort := 18335
+G_ControllerPort := 18335
+G_ServerApiKey := "super-secret-token"
+G_ServerEnabled := true
+
+; 8. CompleteStartupInitialization recovering to G_Initialized == true after a throwing buffered item
+savedStartup := G_Startup
+savedCurrentLang := G_CurrentLang
+savedInitialized := G_Initialized
+savedBufferedArgs := G_BufferedArgs
+savedPendingBrowser := G_PendingBrowserLaunches
+
+G_Startup := { phase: "ready" }
+G_CurrentLang := "de"
+G_Initialized := false
+G_PendingBrowserLaunches := []
+G_BufferedArgs := [0, ["--noop-after-throw"]]
+initArgsThrew := false
+try CompleteStartupInitialization()
+catch {
+    initArgsThrew := true
+}
+Check(!initArgsThrew && G_Initialized == true && G_BufferedArgs.Length == 0, "CompleteStartupInitialization recovers to G_Initialized=true after throwing buffered args item")
+
+G_Startup := { phase: "ready" }
+G_CurrentLang := "de"
+G_Initialized := false
+G_BufferedArgs := []
+G_PendingBrowserLaunches := [{ gen: G_StartupGen }]
+initBrowserThrew := false
+try CompleteStartupInitialization()
+catch {
+    initBrowserThrew := true
+}
+Check(!initBrowserThrew && G_Initialized == true && G_PendingBrowserLaunches.Length == 0, "CompleteStartupInitialization recovers to G_Initialized=true after throwing pending browser item")
+
+G_Startup := savedStartup
+G_CurrentLang := savedCurrentLang
+G_Initialized := savedInitialized
+G_BufferedArgs := savedBufferedArgs
+G_PendingBrowserLaunches := savedPendingBrowser
+
+; 9. IPv6 ::1 URL formatting in CheckServerHealth and ShutdownServerHttp
+Check(CheckServerHealth("::1", G_Phase4V6Port), "CheckServerHealth brackets IPv6 ::1 host")
+Check(ShutdownServerHttp("::1", G_Phase4V6Port, "super-secret-token"), "ShutdownServerHttp brackets IPv6 ::1 host")
+
+; 10. RestartServerProcess disabled redraw, synchronous timer cancel, owned-PID check, and post-probe G_StartupGen fencing
+; 10a. Disabled redraw
+tmpDisabledDir := RegisterPhase4TempDir(A_Temp "\karden_p4_dis_" A_TickCount "_" DllCall("GetCurrentProcessId"))
+FileAppend("[server]`nenabled = false`n", tmpDisabledDir "\config.ini", "UTF-8-RAW")
+G_ServerEnabled := true
+G_ServerStatus := "Running"
+G_CurrentLang := "de"
+UpdateTrayMenu()
+G_DeskScriptPath := tmpDisabledDir "\kardenwort_desk.py"
+RestartServerProcess()
+Check(G_ServerStatus == "Disabled" && GetTrayMenuText(1) == "HTTP Server: Disabled", "RestartServerProcess redraws tray menu immediately when server is disabled")
+
+; 10b. Synchronous timer cancel and owned-PID endpoint release verification
+tmpRestartDir := RegisterPhase4TempDir(A_Temp "\karden_p4_rst_" A_TickCount "_" DllCall("GetCurrentProcessId"))
+FileAppend("[server]`nenabled = true`nhost = 127.0.0.1`nport = " G_Phase4V4Port "`ncontroller_port = " G_Phase4V4Port "`napi_key = tok123`n", tmpRestartDir "\config.ini", "UTF-8-RAW")
+HttpSimpleRequest("GET", "http://127.0.0.1:" G_Phase4V4Port "/__set_health?ok=0")
+G_DeskScriptPath := tmpRestartDir "\kardenwort_desk.py"
+G_ServerEnabled := true
+G_ServerPID := DllCall("GetCurrentProcessId")
+G_Startup := 0
+RestartServerProcess()
+hasRestartTimer := IsSet(G_RestartTimer) && IsObject(G_RestartTimer)
+Check(hasRestartTimer, "RestartServerProcess stores active cancellable timer handle in G_RestartTimer")
+if (hasRestartTimer) {
+    G_RestartTimer.Call()
+    Check(G_ServerStatus == "Restarting..." && (!IsObject(G_Startup) || G_Startup.phase != "waiting"), "Restart poller does not spawn replacement while owned PID is still alive")
+} else {
+    Check(false, "Restart poller does not spawn replacement while owned PID is still alive")
+}
+StopStartupReadiness()
+Check(IsSet(G_RestartTimer) && !IsObject(G_RestartTimer), "StopStartupReadiness synchronously cancels G_RestartTimer")
+G_ServerPID := 0
+
+; 10c. Post-probe G_StartupGen fencing and elimination of self-referencing PollPortRelease closure
+Check(!InStr(ahkSrc, "PollPortRelease()"), "RestartServerProcess eliminates self-referencing PollPortRelease local closure")
+Check(RegExMatch(ahkSrc, "CheckServerHealth\([^\r\n]*\)[\s\S]{0,300}restartGen\s*!=\s*G_StartupGen[\s\S]{0,300}StartServerProcess\(\)"), "Restart poller re-checks restartGen != G_StartupGen after CheckServerHealth before StartServerProcess")
+G_Startup := 0
+RestartServerProcess()
+staleCb := (IsSet(G_RestartTimer) && IsObject(G_RestartTimer)) ? G_RestartTimer : 0
+G_StartupGen += 1
+if (IsObject(staleCb)) {
+    staleCb.Call()
+    Check((!IsObject(G_Startup) || G_Startup.phase != "waiting") && !IsObject(G_RestartTimer), "Stale restart timer cancels without calling StartServerProcess after G_StartupGen advances")
+} else {
+    Check(false, "Stale restart timer cancels without calling StartServerProcess after G_StartupGen advances")
+}
+StopStartupReadiness()
+HttpSimpleRequest("GET", "http://127.0.0.1:" G_Phase4V4Port "/__set_health?ok=1")
+G_DeskScriptPath := savedDeskScriptPath
+
+; 11. SendControllerRequest surfacing 403 diagnostics and transport errors without leaking secrets
+G_ServerHost := "127.0.0.1"
+G_ServerPort := G_Phase4V4Port
+G_ControllerPort := G_Phase4V4Port
+G_ServerApiKey := "super-secret-token"
+resp403 := ""
+ok403 := SendControllerRequest("/api/v1/test-403", "{}", &resp403, 2, "POST")
+Check(!ok403 && IsSet(G_LastControllerError) && InStr(G_LastControllerError, "403") && InStr(G_LastControllerError, "TOKEN_NOT_CONFIGURED"), "SendControllerRequest surfaces HTTP 403 TOKEN_NOT_CONFIGURED diagnostic")
+Check(IsSet(G_LastControllerError) && !InStr(G_LastControllerError, "super-secret-token"), "SendControllerRequest diagnostic does not leak API key")
+G_ControllerPort := 1
+G_ServerPort := 1
+respUnreach := ""
+okUnreach := SendControllerRequest("/api/v1/health", "", &respUnreach, 1, "GET")
+Check(!okUnreach && IsSet(G_LastControllerError) && G_LastControllerError != "" && !InStr(G_LastControllerError, "403"), "SendControllerRequest records transport error distinct from HTTP 403")
+G_ServerPort := G_Phase4V4Port
+G_ControllerPort := G_Phase4V4Port
+
+; 12. OnAhkCall("play") literal -- separator
+G_CapturedRuns := []
+OnAhkCall({}, "play", "C:\py\python.exe`nC:\tts\anki-tts-cli.py`nde`n--clipboard")
+Check(G_CapturedRuns.Length == 1 && InStr(G_CapturedRuns[1].target, ' -- "--clipboard" "de"'), "OnAhkCall play passes literal -- before spoken text")
+
+; 13. LoadCommittedPreferences checking status == "success" and single O(N) JsonParser
+statusValidInit := '{"status":"success","data":{"state_authority":"sqlite","preferences":{"values":{"default_language":"de","theme":"light","default_zoom":125,"auto_inject_updates":true,"auto_save_on_edit":false,"auto_save_on_close":true}}}}'
+Check(LoadCommittedPreferences(statusValidInit), "LoadCommittedPreferences accepts status=success envelope")
+statusErr := '{"status":"error","data":{"state_authority":"sqlite","preferences":{"values":{"default_language":"fr","theme":"dark","default_zoom":150,"auto_inject_updates":false,"auto_save_on_edit":true,"auto_save_on_close":false}}}}'
+Check(!LoadCommittedPreferences(statusErr), "LoadCommittedPreferences rejects non-success top-level status")
+Check(G_CurrentLang == "de" && G_DefaultZoom == 125, "Rejected non-success status preserves previous committed globals")
+statusOk := '{"status":"success","data":{"state_authority":"sqlite","preferences":{"values":{"default_language":"fr","theme":"dark","default_zoom":110,"auto_inject_updates":true,"auto_save_on_edit":false,"auto_save_on_close":true}}}}'
+Check(LoadCommittedPreferences(statusOk) && G_CurrentLang == "fr" && G_DefaultZoom == 110, "LoadCommittedPreferences commits valid status=success snapshot")
+Check(!InStr(ahkSrc, "ParseVal(depth)"), "Duplicate CommittedPrimitive JSON parser removed from kardenwort-window.ahk")
+Check(!InStr(jsonParserSrc, "SubStr(state.text, state.pos)") && InStr(jsonParserSrc, '"A)-?'), "JsonParser _JsonParseNumber uses anchored PCRE A) without O(N^2) SubStr slice")
+
+; 14. DeskStartup.Fail guarded Project()
+class ThrowingProjectStartup extends DeskStartup {
+    Project(message) {
+        throw Error("Simulated tray projection failure")
+    }
+}
+dsFail := ThrowingProjectStartup("127.0.0.1", 18335, "tok", 5000, 100)
+dsFail.phase := "waiting"
+failThrew := false
+try dsFail.Fail("Preferences unavailable (HTTP 500)")
+catch {
+    failThrew := true
+}
+Check(!failThrew && dsFail.phase == "failed", "DeskStartup.Fail guards throwing Project() callback")
+
+; 15 & 16. FetchHtmlViaHttp decoding children with ] and \uXXXX via JsonParse, and G_SplitGapLimit preserving "0"
+G_ServerHost := "127.0.0.1"
+G_ServerPort := G_Phase4V4Port
+G_ControllerPort := G_Phase4V4Port
+G_Theme := "dark"
+G_DefaultZoom := 100
+G_SplitGapLimit := "0"
+outB64 := "", errJSON := "", outChildren := []
+rcRender := FetchHtmlViaHttp("de", "20261209000001", "multi", "Haus", "", 1, false, &outB64, &errJSON, &outChildren)
+Check(rcRender == 0 && outB64 == "PGgxPiJjaGlsZHJlbiI6WyJmYWtlIl08L2gxPg==", "FetchHtmlViaHttp decodes html_b64 cleanly")
+expectedChildPath := "C:\tmp\dir[1]\file]name" Chr(0xE4) ".tsv"
+Check(outChildren.Length == 2 && outChildren[1] == "--restore" && outChildren[2] == expectedChildPath, "FetchHtmlViaHttp decodes children with ] and \uXXXX escapes via JsonParse")
+
+lastRenderResp := HttpSimpleRequest("GET", "http://127.0.0.1:" G_Phase4V4Port "/__last_render")
+lastRenderObj := JsonParse(lastRenderResp.text)
+Check(lastRenderObj.Has("split_gap_limit") && lastRenderObj["split_gap_limit"] == 0, "FetchHtmlViaHttp preserves G_SplitGapLimit string 0 as 0")
+
+HttpSimpleRequest("GET", "http://127.0.0.1:" G_Phase4V4Port "/__set_render_mode?mode=html_decoy")
+outB64Decoy := "", errJSONDecoy := "", outChildrenDecoy := []
+rcDecoy := FetchHtmlViaHttp("de", "20261209000002", "multi", "Haus", "", 1, false, &outB64Decoy, &errJSONDecoy, &outChildrenDecoy)
+Check(rcDecoy == 0 && outChildrenDecoy.Length == 2 && outChildrenDecoy[1] == "--restore" && outChildrenDecoy[2] == "real.tsv", "FetchHtmlViaHttp ignores literal children text inside html field")
+HttpSimpleRequest("GET", "http://127.0.0.1:" G_Phase4V4Port "/__set_render_mode?mode=default")
+G_SplitGapLimit := "60"
+
+; 17. OpenServerLogsDir resolving relative/configured results_dir and generated_results_dir
+tmpLogsRoot := RegisterPhase4TempDir(A_Temp "\karden_p4_logs_" A_TickCount "_" DllCall("GetCurrentProcessId"))
+tmpLogsDesk := tmpLogsRoot "\desk"
+tmpLogsCustom := tmpLogsDesk "\custom_results"
+tmpLogsExt := tmpLogsRoot "\ext_logs"
+DirCreate(tmpLogsDesk)
+DirCreate(tmpLogsCustom)
+DirCreate(tmpLogsExt)
+G_DeskScriptPath := tmpLogsDesk "\kardenwort_desk.py"
+
+try FileDelete(tmpLogsDesk "\config.ini")
+FileAppend("[settings]`nresults_dir = ../ext_logs `; relative parent dir`n", tmpLogsDesk "\config.ini", "UTF-8-RAW")
+G_CapturedRuns := []
+OpenServerLogsDir()
+Check(G_CapturedRuns.Length == 1 && G_CapturedRuns[1].target == ('explorer.exe "' tmpLogsExt '"'), "OpenServerLogsDir resolves relative [settings] results_dir")
+
+try FileDelete(tmpLogsDesk "\config.ini")
+FileAppend("[project_structure]`ngenerated_results_dir = ./custom_results `; project structure dir`n", tmpLogsDesk "\config.ini", "UTF-8-RAW")
+G_CapturedRuns := []
+OpenServerLogsDir()
+Check(G_CapturedRuns.Length == 1 && G_CapturedRuns[1].target == ('explorer.exe "' tmpLogsCustom '"'), "OpenServerLogsDir resolves relative [project_structure] generated_results_dir")
+
+try FileDelete(tmpLogsDesk "\config.ini")
+FileAppend("[server]`ngenerated_results_dir = " tmpLogsExt " `; absolute dir`n", tmpLogsDesk "\config.ini", "UTF-8-RAW")
+G_CapturedRuns := []
+OpenServerLogsDir()
+Check(G_CapturedRuns.Length == 1 && G_CapturedRuns[1].target == ('explorer.exe "' tmpLogsExt '"'), "OpenServerLogsDir resolves absolute [server] generated_results_dir")
+G_DeskScriptPath := savedDeskScriptPath
+
+; 18. ExtractParentDir bare filename and empty input
+Check(ExtractParentDir("kardenwort_desk.py") == "", "ExtractParentDir returns empty string for bare filename")
+Check(ExtractParentDir("") == "", "ExtractParentDir returns empty string for empty input")
+
+; 19. SetLanguage(detectedLang) return value checked in _LaunchKardenwortWindowInternal
+Check(!RegExMatch(ahkSrc, "m)^\s*SetLanguage\(detectedLang\)\s*$") && RegExMatch(ahkSrc, "if\s*\(?[^;\r\n]*SetLanguage\(detectedLang\)"), "_LaunchKardenwortWindowInternal checks SetLanguage(detectedLang) return value")
+
+; 20. FsmDispatch releasing G_FsmDispatching on throw
+G_AutoSave := 0
+G_FsmDispatching := false
+badGui := { FsmState: FSM_IDLE, FsmMemory: Map("IsDirty", false, "AutoSavePending", false) }
+fsmThrew := false
+try FsmDispatch(badGui, EV_DIRTY)
+catch {
+    fsmThrew := true
+}
+Check(fsmThrew && !G_FsmDispatching, "FsmDispatch releases G_FsmDispatching guard on throw")
+goodGui := MakeMockGui()
+goodGui.FsmState := FSM_IDLE
+goodGui.FsmMemory["IsDirty"] := false
+goodGui.FsmMemory["AutoSavePending"] := false
+FsmDispatch(goodGui, EV_DIRTY)
+Check(goodGui.FsmMemory["IsDirty"] == true, "FsmDispatch continues dispatching normally after prior exception")
+G_FsmDispatching := false
+
+; 21. OpenAdminPanel token-free URL (IPv4 and IPv6)
+G_ServerHost := "127.0.0.1"
+G_ControllerPort := 18335
+G_ServerApiKey := "secret123"
+G_CapturedRuns := []
+OpenAdminPanel()
+Check(G_CapturedRuns.Length == 1 && G_CapturedRuns[1].target == "http://127.0.0.1:18335/admin" && !InStr(G_CapturedRuns[1].target, "token=") && !InStr(G_CapturedRuns[1].target, "secret123"), "OpenAdminPanel opens token-free IPv4 URL")
+G_ServerHost := "::1"
+G_CapturedRuns := []
+OpenAdminPanel()
+Check(G_CapturedRuns.Length == 1 && G_CapturedRuns[1].target == "http://[::1]:18335/admin" && !InStr(G_CapturedRuns[1].target, "token=") && !InStr(G_CapturedRuns[1].target, "secret123"), "OpenAdminPanel opens token-free bracketed IPv6 URL")
+G_ServerHost := "127.0.0.1"
 
 FileAppend("SUMMARY: passed=" passed " failed=" failed "`n", outFile)
 ExitApp(failed > 0 ? 1 : 0)
