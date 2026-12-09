@@ -153,7 +153,9 @@ class DeskStartup {
     Fail(message) {
         this.Stop()
         this.phase := "failed"
-        this.Project(message)
+        try this.Project(message)
+        catch as err
+            OutputDebug("Desk startup failure projection error: " err.Message)
     }
 
     NotifyReady() {

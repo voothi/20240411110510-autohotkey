@@ -201,8 +201,7 @@ _JsonParseLiteral(state) {
 }
 
 _JsonParseNumber(state) {
-    rest := SubStr(state.text, state.pos)
-    if !RegExMatch(rest, "^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", &m)
+    if !RegExMatch(state.text, "A)-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", &m, state.pos)
         throw ValueError("Invalid JSON number at position " state.pos)
     raw := m[0]
     state.pos += StrLen(raw)
