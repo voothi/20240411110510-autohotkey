@@ -25,3 +25,10 @@ Verification scripts SHALL follow the naming pattern `test_<ComponentName>.ahk` 
 - **THEN** `kardenwort-window\tests\test_phase4_hardening.ahk` is executed and reported in stdout
 - **AND** `git status --short` remains clean after the run
 
+### Requirement: Python Bytecode Clean-Worktree Exclusion
+`.gitignore` in `U:\voothi\20240411110510-autohotkey` SHALL exclude `__pycache__/` and `*.pyc` alongside `kardenwort-window/tests/phase4_test_results.txt` so running `run_tests.py` or Python syntax checks never dirties the repository worktree prior to `multi-repo-sync sync`.
+
+#### Scenario: Python test runner execution leaves git status clean
+- **WHEN** `python run_tests.py` or `python -m py_compile run_tests.py` executes inside `U:\voothi\20240411110510-autohotkey`
+- **THEN** any generated `__pycache__/` or `*.pyc` artifacts are ignored by git and `git status --short` remains empty
+
