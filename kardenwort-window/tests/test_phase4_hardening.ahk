@@ -258,11 +258,36 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p.path == "/api/v1/render":
             state["last_render"] = raw
+            use_ascii = True
             if state["render_mode"] == "html_decoy":
                 payload = {"status": "success", "html": "{\"children\":[\"fake\"]}", "children": ["--restore", "real.tsv"]}
+            elif state["render_mode"] == "large_full":
+                html_chunk = "<div class=\"row\">Gr\u00fc\u00dfe \u2014 \u041f\u0440\u0438\u0432\u0435\u0442</div>\n"
+                payload = {
+                    "status": "success",
+                    "data": {
+                        "ok": True,
+                        "zid": "20261210000001",
+                        "session_zid": "20261210000001",
+                        "html": html_chunk * 40000,
+                        "html_b64": "QUFB" * 524288,
+                        "children": ["--restore", "C:\\tmp\\large_child.tsv"],
+                    },
+                }
+                use_ascii = False
+            elif state["render_mode"] == "metadata_only":
+                payload = {
+                    "status": "success",
+                    "data": {
+                        "ok": True,
+                        "zid": "20261210000001",
+                        "session_zid": "20261210000001",
+                        "children": ["--seq-num", "2", "--restore", "C:\\tmp\\20261210000002-s1.en.tsv"],
+                    },
+                }
             else:
                 payload = {"status": "success", "html_b64": "PGgxPiJjaGlsZHJlbiI6WyJmYWtlIl08L2gxPg==", "children": ["--restore", "C:\\tmp\\dir[1]\\file]name\u00e4.tsv"]}
-            self._send(200, json.dumps(payload, ensure_ascii=True))
+            self._send(200, json.dumps(payload, ensure_ascii=use_ascii))
             return
         if p.path == "/__quit":
             self._send(200, "bye")
@@ -731,6 +756,90 @@ tmplCfgText := FileRead(A_ScriptDir "\..\config.ini.template", "UTF-8")
 Check(!RegExMatch(liveCfgText, "i)deprecat") && !RegExMatch(liveCfgText, "i)frozen\s*/\s*maintenance-only"), "kardenwort-window/config.ini contains zero deprecation or frozen markers")
 Check(!RegExMatch(tmplCfgText, "i)deprecat") && !RegExMatch(tmplCfgText, "i)frozen\s*/\s*maintenance-only"), "kardenwort-window/config.ini.template contains zero deprecation or frozen markers")
 Check(ExtractIniKeySignature(liveCfgText) == ExtractIniKeySignature(tmplCfgText) && ExtractIniKeySignature(liveCfgText) != "", "kardenwort-window/config.ini and config.ini.template maintain 1:1 section/key parity")
+
+; ===================================================================================
+; Render JSON Limit, Chunked PCRE String Parsing, and Response Mode Tests (20261210091515)
+; ===================================================================================
+
+; 26. JsonParser.ahk chunked PCRE string scanning, strict control-char rejection, and 1 MiB default limit
+_RepeatStr(chunk, count) {
+    out := ""
+    cur := chunk
+    n := count
+    while (n > 0) {
+        if (n & 1)
+            out .= cur
+        n >>= 1
+        if (n > 0)
+            cur .= cur
+    }
+    return out
+}
+
+CheckThrows(() => JsonParse('{"s":"line1`nline2"}'), "JsonParse rejects unescaped LF inside string")
+CheckThrows(() => JsonParse('{"s":"line1`rline2"}'), "JsonParse rejects unescaped CR inside string")
+CheckThrows(() => JsonParse('{"s":"col1`tcol2"}'), "JsonParse rejects unescaped TAB inside string")
+CheckThrows(() => JsonParse('{"s":"a' Chr(1) 'b"}'), "JsonParse rejects unescaped 0x01 control char inside string")
+CheckThrows(() => JsonParse('{"s":"a' Chr(0x1F) 'b"}'), "JsonParse rejects unescaped 0x1F control char inside string")
+
+mixedStrJson := '{"empty":"","mix":"Gr' Chr(0xFC) Chr(0xDF) 'e \"quoted\" \\\\ \n ' Chr(0x041F) Chr(0x0440) Chr(0x0438) Chr(0x0432) Chr(0x0435) Chr(0x0442) ' \u00E4\uD83D\uDE00"}'
+mixedObj := JsonParse(mixedStrJson)
+Check(mixedObj["empty"] == "", "JsonParse handles empty string cleanly with chunked scanner")
+Check(InStr(mixedObj["mix"], 'Gr' Chr(0xFC) Chr(0xDF) 'e "quoted" \\') && InStr(mixedObj["mix"], "`n") && InStr(mixedObj["mix"], Chr(0x041F) Chr(0x0440) Chr(0x0438) Chr(0x0432) Chr(0x0435) Chr(0x0442)) && InStr(mixedObj["mix"], Chr(0xE4)), "JsonParse preserves mixed unescaped Unicode, escapes, and surrogates")
+
+over1MibJson := '{"blob":"' _RepeatStr("A", 1048580) '"}'
+over1MibMsg := ""
+try {
+    JsonParse(over1MibJson)
+} catch as err1M {
+    over1MibMsg := err1M.Message
+}
+Check(InStr(over1MibMsg, "JSON input exceeds byte limit"), "JsonParse default 1 MiB limit still rejects >1 MiB payloads when maxBytes is omitted")
+
+large3MibPayload := _RepeatStr("QUFB", 786432) ; 3,145,728 chars (3 MiB)
+large3MibJson := '{"status":"success","data":{"html_b64":"' large3MibPayload '"}}'
+t0 := DllCall("GetTickCount64", "UInt64")
+largeParsed := JsonParse(large3MibJson, 67108864)
+elapsed3Mib := DllCall("GetTickCount64", "UInt64") - t0
+Check(largeParsed["data"]["html_b64"] == large3MibPayload && elapsed3Mib < 3000, "JsonParse decodes 3 MiB JSON string with explicit 64 MiB bound rapidly (" elapsed3Mib "ms)")
+Check(InStr(jsonParserSrc, 'InStr(text, `'"`', true,') && !InStr(jsonParserSrc, "state.text") && !InStr(jsonParserSrc, "SubStr(state.text, state.pos)"), "JsonParser uses zero-copy ByRef text and native UTF-16 InStr scanning without O(N^2) copies")
+escEdgeObj := JsonParse('{"bs":"a\\","qt":"a\"b"}')
+Check(escEdgeObj["bs"] == "a\" && escEdgeObj["qt"] == 'a"b', "JsonParse handles trailing escaped backslash and embedded escaped quote cleanly")
+CheckThrows(() => JsonParse('{"unterm":"a\"'), "JsonParse rejects unterminated string ending in escaped quote")
+
+; 27. FetchHtmlViaHttp decoding >3.5 MiB /api/v1/render response and defaulting to response_mode=html_b64
+G_ServerHost := "127.0.0.1"
+G_ServerPort := G_Phase4V4Port
+G_ControllerPort := G_Phase4V4Port
+G_Theme := "dark"
+G_DefaultZoom := 100
+G_SplitGapLimit := "60"
+HttpSimpleRequest("GET", "http://127.0.0.1:" G_Phase4V4Port "/__set_render_mode?mode=large_full")
+outB64Large := "", errJSONLarge := "", outChildrenLarge := []
+tRender0 := DllCall("GetTickCount64", "UInt64")
+rcLarge := FetchHtmlViaHttp("en", "20261210000001", "multi", "Hello world.", "", 1, false, &outB64Large, &errJSONLarge, &outChildrenLarge)
+elapsedLarge := DllCall("GetTickCount64", "UInt64") - tRender0
+Check(rcLarge == 0 && StrLen(outB64Large) == 2097152 && elapsedLarge < 5000, "FetchHtmlViaHttp decodes >3.5 MiB render JSON cleanly without byte-limit failure (" elapsedLarge "ms)")
+Check(outChildrenLarge.Length == 2 && outChildrenLarge[1] == "--restore" && outChildrenLarge[2] == "C:\tmp\large_child.tsv", "FetchHtmlViaHttp preserves children from >3.5 MiB render envelope")
+lastLargeReq := JsonParse(HttpSimpleRequest("GET", "http://127.0.0.1:" G_Phase4V4Port "/__last_render").text)
+Check(lastLargeReq.Has("response_mode") && lastLargeReq["response_mode"] == "html_b64", "FetchHtmlViaHttp defaults to response_mode=html_b64")
+
+; 28. FetchHtmlViaHttp metadata mode (both updated and legacy full server responses) & _ExecuteBrowserLaunch wiring
+HttpSimpleRequest("GET", "http://127.0.0.1:" G_Phase4V4Port "/__set_render_mode?mode=metadata_only")
+outB64Meta := "", errJSONMeta := "", outChildrenMeta := []
+rcMeta := FetchHtmlViaHttp("en", "20261210000001", "multi", "Hello world.", "", 1, false, &outB64Meta, &errJSONMeta, &outChildrenMeta, "metadata")
+Check(rcMeta == 0 && outB64Meta == "", "FetchHtmlViaHttp metadata mode succeeds with empty outB64")
+Check(outChildrenMeta.Length == 4 && outChildrenMeta[1] == "--seq-num" && outChildrenMeta[2] == "2" && outChildrenMeta[3] == "--restore" && outChildrenMeta[4] == "C:\tmp\20261210000002-s1.en.tsv", "FetchHtmlViaHttp metadata mode extracts outChildren accurately")
+lastMetaReq := JsonParse(HttpSimpleRequest("GET", "http://127.0.0.1:" G_Phase4V4Port "/__last_render").text)
+Check(lastMetaReq.Has("response_mode") && lastMetaReq["response_mode"] == "metadata", "FetchHtmlViaHttp sends response_mode=metadata when requested")
+
+HttpSimpleRequest("GET", "http://127.0.0.1:" G_Phase4V4Port "/__set_render_mode?mode=large_full")
+outB64MetaLegacy := "", errJSONMetaLegacy := "", outChildrenMetaLegacy := []
+rcMetaLegacy := FetchHtmlViaHttp("en", "20261210000001", "multi", "Hello world.", "", 1, false, &outB64MetaLegacy, &errJSONMetaLegacy, &outChildrenMetaLegacy, "metadata")
+Check(rcMetaLegacy == 0 && outChildrenMetaLegacy.Length == 2 && outChildrenMetaLegacy[2] == "C:\tmp\large_child.tsv", "FetchHtmlViaHttp metadata mode stays compatible with un-restarted controller returning >3.5 MiB full HTML")
+HttpSimpleRequest("GET", "http://127.0.0.1:" G_Phase4V4Port "/__set_render_mode?mode=default")
+
+Check(RegExMatch(ahkSrc, "_ExecuteBrowserLaunch\([\s\S]{0,600}FetchHtmlViaHttp\([^\r\n]*,\s*`"metadata`"\s*\)"), "_ExecuteBrowserLaunch calls FetchHtmlViaHttp in metadata response mode")
 
 FileAppend("SUMMARY: passed=" passed " failed=" failed "`n", outFile)
 ExitApp(failed > 0 ? 1 : 0)

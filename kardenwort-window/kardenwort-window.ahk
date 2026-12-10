@@ -1929,6 +1929,7 @@ global G_WebTabMode := "container"
 global G_RestartTimer := 0
 global G_RestartTimerGen := 0
 global G_LastControllerError := ""
+global G_RenderJsonMaxBytes := 67108864
 
 ExtractParentDir(filePath) {
     normalized := RTrim(StrReplace(Trim(filePath), "/", "\"), "\")
@@ -2074,9 +2075,9 @@ _ParseOptionalSplitGapLimit(rawVal) {
     return Integer(clean)
 }
 
-FetchHtmlViaHttp(targetLang, zid, textMode, sourceText, tsvPath, seqNum, isBypass, &outB64, &errJSON, &outChildren := []) {
+FetchHtmlViaHttp(targetLang, zid, textMode, sourceText, tsvPath, seqNum, isBypass, &outB64, &errJSON, &outChildren := [], responseMode := "html_b64") {
     outChildren := []
-    global G_Theme, G_DefaultZoom, G_SplitGapLimit, G_WindowCount
+    global G_Theme, G_DefaultZoom, G_SplitGapLimit, G_WindowCount, G_RenderJsonMaxBytes
     if (Trim(targetLang) == "") {
         errJSON := "Committed language is unavailable"
         return 1
@@ -2084,6 +2085,7 @@ FetchHtmlViaHttp(targetLang, zid, textMode, sourceText, tsvPath, seqNum, isBypas
     ep := ResolveControllerEndpoint()
     url := ep.baseUrl . "/api/v1/render"
     gapLimit := IsSet(G_SplitGapLimit) ? _ParseOptionalSplitGapLimit(G_SplitGapLimit) : ""
+    effectiveResponseMode := (responseMode == "metadata" || responseMode == "html_b64" || responseMode == "full") ? responseMode : "html_b64"
 
     payload := "{"
         . '"session_zid": ' JSON_Stringify(zid)
@@ -2095,6 +2097,7 @@ FetchHtmlViaHttp(targetLang, zid, textMode, sourceText, tsvPath, seqNum, isBypas
         . ', "seq_num": ' (seqNum ? seqNum : 1)
         . (gapLimit is Integer ? ', "split_gap_limit": ' gapLimit : '')
         . ', "bypass_lang_check": ' (isBypass ? "true" : "false")
+        . ', "response_mode": ' JSON_Stringify(effectiveResponseMode)
         . (tsvPath != "" ? ', "tsv": ' JSON_Stringify(tsvPath) : '')
         . (sourceText != "" ? ', "text": ' JSON_Stringify(sourceText) : '')
         . "}"
@@ -2118,13 +2121,26 @@ FetchHtmlViaHttp(targetLang, zid, textMode, sourceText, tsvPath, seqNum, isBypas
         http.Send(payload)
 
         if (http.Status == 200) {
-            parsed := JsonParse(http.ResponseText)
+            renderMaxBytes := (IsSet(G_RenderJsonMaxBytes) && (G_RenderJsonMaxBytes is Integer) && G_RenderJsonMaxBytes > 0) ? G_RenderJsonMaxBytes : 67108864
+            parsed := JsonParse(http.ResponseText, renderMaxBytes)
             if (parsed is Map) {
+                if (parsed.Has("status") && (!JsonIsString(parsed["status"]) || parsed["status"] != "success")) {
+                    errJSON := "HTTP error: Render response status is not success"
+                    return -1
+                }
                 dataObj := (parsed.Has("data") && (parsed["data"] is Map)) ? parsed["data"] : parsed
                 if (dataObj.Has("children") && (dataObj["children"] is Array)) {
                     for childItem in dataObj["children"] {
                         if JsonIsString(childItem)
                             outChildren.Push(childItem)
+                    }
+                }
+                if (effectiveResponseMode == "metadata") {
+                    hasOk := dataObj.Has("ok") && JsonIsBool(dataObj["ok"]) && dataObj["ok"].value == true
+                    hasZid := (dataObj.Has("session_zid") && JsonIsString(dataObj["session_zid"]) && dataObj["session_zid"] != "")
+                        || (dataObj.Has("zid") && JsonIsString(dataObj["zid"]) && dataObj["zid"] != "")
+                    if (hasOk || hasZid) {
+                        return 0
                     }
                 }
                 if (dataObj.Has("html_b64") && JsonIsString(dataObj["html_b64"]) && dataObj["html_b64"] != "") {
@@ -3169,7 +3185,7 @@ _ExecuteBrowserLaunch(sourceText, textMode, ZID) {
 
     ; Initialize session via HTTP render fast-path so session data and tsv are prepared
     local outB64 := "", errJSON := "", outChildren := []
-    status := FetchHtmlViaHttp(G_CurrentLang, ZID, textMode, sourceText, "", 1, false, &outB64, &errJSON, &outChildren)
+    status := FetchHtmlViaHttp(G_CurrentLang, ZID, textMode, sourceText, "", 1, false, &outB64, &errJSON, &outChildren, "metadata")
     if (status != 0 && status != 200) {
         if (status == 422 && InStr(errJSON, "LANGUAGE_MISMATCH")) {
             ; Language mismatch detected: Open dedicated standalone language verification page
