@@ -2003,46 +2003,98 @@ ResolveControllerEndpoint() {
 
 LoadServerConfig() {
     global G_DeskScriptPath, G_ServerEnabled, G_ServerHost, G_ServerPort, G_ControllerPort, G_ServerApiKey, G_ServerStatus
-    global G_DeliveryMode, G_WebTabMode
+    global G_DeliveryMode, G_WebTabMode, G_LastControllerError
     deskConfigPath := ResolveDeskConfigPath()
+    secretsConfigError := ""
 
     if (deskConfigPath != "" && FileExist(deskConfigPath)) {
-        enabledStr := StrLower(StripIniComment(IniRead(deskConfigPath, "server", "enabled", "false")))
+        enabledStr := StrLower(StripIniComment(IniRead(deskConfigPath, "server", "enabled", "true")))
         G_ServerEnabled := (enabledStr == "true" || enabledStr == "1")
         G_ServerHost := StripIniComment(IniRead(deskConfigPath, "server", "host", "127.0.0.1"))
         G_ServerPort := StripIniComment(IniRead(deskConfigPath, "server", "port", 18335))
         G_ControllerPort := StripIniComment(IniRead(deskConfigPath, "server", "controller_port", G_ServerPort))
-        G_ServerApiKey := StripIniComment(IniRead(deskConfigPath, "server", "api_key", ""))
+        G_ServerApiKey := Trim(IniRead(deskConfigPath, "server", "api_key", ""))
         if (G_ServerApiKey == "") {
-            secretsPath := Trim(EnvGet("KARDENWORT_SECRETS_FILE"))
-            if (secretsPath == "") {
-                kwHome := Trim(EnvGet("KARDENWORT_HOME"))
-                if (kwHome != "")
-                    secretsPath := RTrim(kwHome, "\/") . "\secrets.ini"
+            envSecretsFile := Trim(EnvGet("KARDENWORT_SECRETS_FILE"))
+            envKwHome := Trim(EnvGet("KARDENWORT_HOME"))
+            secretsPath := envSecretsFile
+            isExplicitOverride := (secretsPath != "")
+            if (secretsPath == "" && envKwHome != "") {
+                secretsPath := RTrim(envKwHome, "\/") . "\secrets.ini"
+                isExplicitOverride := true
             }
             if (secretsPath == "") {
                 cfgSecrets := Trim(StripIniComment(IniRead(deskConfigPath, "secrets", "secrets_file", "")))
-                if (cfgSecrets != "")
+                if (cfgSecrets != "") {
                     secretsPath := cfgSecrets
+                    isExplicitOverride := (StrReplace(cfgSecrets, "\", "/") != "~/.kardenwort/secrets.ini")
+                }
             }
             userHome := EnvGet("USERPROFILE")
+            defaultSecretsPath := (userHome != "") ? (RTrim(userHome, "\/") . "\.kardenwort\secrets.ini") : ""
             if (secretsPath == "") {
-                if (userHome != "")
-                    secretsPath := RTrim(userHome, "\/") . "\.kardenwort\secrets.ini"
+                secretsPath := defaultSecretsPath
             } else {
                 if (secretsPath == "~") {
                     secretsPath := userHome
                 } else if (SubStr(secretsPath, 1, 2) == "~/" || SubStr(secretsPath, 1, 2) == "~\") {
-                    secretsPath := RTrim(userHome, "\/") . "\" . SubStr(secretsPath, 3)
+                    relPath := LTrim(SubStr(secretsPath, 3), "\/")
+                    secretsPath := (relPath == "") ? userHome : (RTrim(userHome, "\/") . "\" . relPath)
                 } else if (!RegExMatch(secretsPath, "^(?:[A-Za-z]:[\\/]|\\\\)")) {
                     deskDir := ExtractParentDir(deskConfigPath)
                     if (deskDir != "")
                         secretsPath := RTrim(deskDir, "\/") . "\" . secretsPath
                 }
                 secretsPath := StrReplace(secretsPath, "/", "\")
+                if (isExplicitOverride && envSecretsFile == "" && envKwHome == "" && defaultSecretsPath != "" && StrLower(secretsPath) == StrLower(defaultSecretsPath))
+                    isExplicitOverride := false
             }
-            if (secretsPath != "" && FileExist(secretsPath))
-                G_ServerApiKey := StripIniComment(IniRead(secretsPath, "server", "api_key", ""))
+            if (secretsPath != "") {
+                attr := FileExist(secretsPath)
+                if (attr != "" && InStr(attr, "D")) {
+                    secretsConfigError := SanitizeDiagnostic("External secrets path is a directory: " . secretsPath)
+                    G_ServerApiKey := ""
+                } else if (attr == "") {
+                    if (isExplicitOverride)
+                        secretsConfigError := SanitizeDiagnostic("Configured external secrets file not found: " . secretsPath)
+                    G_ServerApiKey := ""
+                } else {
+                    try {
+                        rawText := FileRead(secretsPath, "UTF-8")
+                    } catch as err {
+                        secretsConfigError := SanitizeDiagnostic("Failed to read external secrets file " . secretsPath . ": " . err.Message)
+                        rawText := ""
+                    }
+                    if (secretsConfigError == "") {
+                        currentSection := ""
+                        for rawLine in StrSplit(rawText, "`n", "`r") {
+                            trimmedLine := Trim(rawLine)
+                            if (trimmedLine == "" || SubStr(trimmedLine, 1, 1) == ";" || SubStr(trimmedLine, 1, 1) == "#")
+                                continue
+                            if (SubStr(trimmedLine, 1, 1) == "[") {
+                                if (SubStr(trimmedLine, -1) != "]" || Trim(SubStr(trimmedLine, 2, StrLen(trimmedLine) - 2)) == "") {
+                                    secretsConfigError := SanitizeDiagnostic("Malformed external secrets file (invalid section header): " . secretsPath)
+                                    G_ServerApiKey := ""
+                                    break
+                                }
+                                currentSection := StrLower(Trim(SubStr(trimmedLine, 2, StrLen(trimmedLine) - 2)))
+                                continue
+                            }
+                            if (currentSection == "") {
+                                secretsConfigError := SanitizeDiagnostic("Malformed external secrets file (missing section header): " . secretsPath)
+                                G_ServerApiKey := ""
+                                break
+                            }
+                            eqPos := InStr(rawLine, "=")
+                            if (currentSection == "server" && eqPos > 1) {
+                                keyName := StrLower(Trim(SubStr(rawLine, 1, eqPos - 1)))
+                                if (keyName == "api_key")
+                                    G_ServerApiKey := Trim(SubStr(rawLine, eqPos + 1))
+                            }
+                        }
+                    }
+                }
+            }
         }
         rawDeliveryMode := StrLower(StripIniComment(IniRead(deskConfigPath, "sentences_mode", "delivery_mode", "")))
         if (rawDeliveryMode == "") {
@@ -2054,7 +2106,14 @@ LoadServerConfig() {
         G_WebTabMode := (G_DeliveryMode == "container") ? "container" : "tabs"
     }
 
-    G_ServerStatus := G_ServerEnabled ? "Offline" : "Disabled"
+    if (secretsConfigError != "") {
+        G_LastControllerError := secretsConfigError
+        OutputDebug("LoadServerConfig failed: " . secretsConfigError)
+        G_ServerStatus := G_ServerEnabled ? "Config error" : "Disabled"
+    } else {
+        G_LastControllerError := ""
+        G_ServerStatus := G_ServerEnabled ? "Offline" : "Disabled"
+    }
 }
 
 _ExtractHttpErrorCode(body) {
