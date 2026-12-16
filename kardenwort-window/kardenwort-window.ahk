@@ -2013,6 +2013,37 @@ LoadServerConfig() {
         G_ServerPort := StripIniComment(IniRead(deskConfigPath, "server", "port", 18335))
         G_ControllerPort := StripIniComment(IniRead(deskConfigPath, "server", "controller_port", G_ServerPort))
         G_ServerApiKey := StripIniComment(IniRead(deskConfigPath, "server", "api_key", ""))
+        if (G_ServerApiKey == "") {
+            secretsPath := Trim(EnvGet("KARDENWORT_SECRETS_FILE"))
+            if (secretsPath == "") {
+                kwHome := Trim(EnvGet("KARDENWORT_HOME"))
+                if (kwHome != "")
+                    secretsPath := RTrim(kwHome, "\/") . "\secrets.ini"
+            }
+            if (secretsPath == "") {
+                cfgSecrets := Trim(StripIniComment(IniRead(deskConfigPath, "secrets", "secrets_file", "")))
+                if (cfgSecrets != "")
+                    secretsPath := cfgSecrets
+            }
+            userHome := EnvGet("USERPROFILE")
+            if (secretsPath == "") {
+                if (userHome != "")
+                    secretsPath := RTrim(userHome, "\/") . "\.kardenwort\secrets.ini"
+            } else {
+                if (secretsPath == "~") {
+                    secretsPath := userHome
+                } else if (SubStr(secretsPath, 1, 2) == "~/" || SubStr(secretsPath, 1, 2) == "~\") {
+                    secretsPath := RTrim(userHome, "\/") . "\" . SubStr(secretsPath, 3)
+                } else if (!RegExMatch(secretsPath, "^(?:[A-Za-z]:[\\/]|\\\\)")) {
+                    deskDir := ExtractParentDir(deskConfigPath)
+                    if (deskDir != "")
+                        secretsPath := RTrim(deskDir, "\/") . "\" . secretsPath
+                }
+                secretsPath := StrReplace(secretsPath, "/", "\")
+            }
+            if (secretsPath != "" && FileExist(secretsPath))
+                G_ServerApiKey := StripIniComment(IniRead(secretsPath, "server", "api_key", ""))
+        }
         rawDeliveryMode := StrLower(StripIniComment(IniRead(deskConfigPath, "sentences_mode", "delivery_mode", "")))
         if (rawDeliveryMode == "") {
             rawWtm := StrLower(StripIniComment(IniRead(deskConfigPath, "sentences_mode", "web_tab_mode", "container")))
