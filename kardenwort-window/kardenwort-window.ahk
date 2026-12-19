@@ -2040,14 +2040,17 @@ LoadServerConfig() {
                 } else if (SubStr(secretsPath, 1, 2) == "~/" || SubStr(secretsPath, 1, 2) == "~\") {
                     relPath := LTrim(SubStr(secretsPath, 3), "\/")
                     secretsPath := (relPath == "") ? userHome : (RTrim(userHome, "\/") . "\" . relPath)
+                } else if (SubStr(secretsPath, 1, 1) == "~") {
+                    secretsConfigError := SanitizeDiagnostic("Unsupported named-user tilde path in secrets configuration: " . secretsPath)
+                    G_ServerApiKey := ""
+                    secretsPath := ""
                 } else if (!RegExMatch(secretsPath, "^(?:[A-Za-z]:[\\/]|\\\\)")) {
                     deskDir := ExtractParentDir(deskConfigPath)
                     if (deskDir != "")
                         secretsPath := RTrim(deskDir, "\/") . "\" . secretsPath
                 }
-                secretsPath := StrReplace(secretsPath, "/", "\")
-                if (isExplicitOverride && envSecretsFile == "" && envKwHome == "" && defaultSecretsPath != "" && StrLower(secretsPath) == StrLower(defaultSecretsPath))
-                    isExplicitOverride := false
+                if (secretsPath != "")
+                    secretsPath := StrReplace(secretsPath, "/", "\")
             }
             if (secretsPath != "") {
                 attr := FileExist(secretsPath)
@@ -2086,10 +2089,18 @@ LoadServerConfig() {
                                 break
                             }
                             eqPos := InStr(rawLine, "=")
-                            if (currentSection == "server" && eqPos > 1) {
-                                keyName := StrLower(Trim(SubStr(rawLine, 1, eqPos - 1)))
+                            colonPos := InStr(rawLine, ":")
+                            delimPos := 0
+                            if (eqPos > 0 && colonPos > 0)
+                                delimPos := Min(eqPos, colonPos)
+                            else if (eqPos > 0)
+                                delimPos := eqPos
+                            else if (colonPos > 0)
+                                delimPos := colonPos
+                            if (currentSection == "server" && delimPos > 1) {
+                                keyName := StrLower(Trim(SubStr(rawLine, 1, delimPos - 1)))
                                 if (keyName == "api_key")
-                                    G_ServerApiKey := Trim(SubStr(rawLine, eqPos + 1))
+                                    G_ServerApiKey := Trim(SubStr(rawLine, delimPos + 1))
                             }
                         }
                     }
@@ -2294,12 +2305,20 @@ ShutdownServerHttp(baseUrlOrHost, port := "", apiKey := "") {
 }
 
 StartServerProcess() {
-    global G_ServerEnabled, G_Startup, G_StartupTimeoutMs, G_StartupPollMs
+    global G_ServerEnabled, G_ServerStatus, G_LastControllerError, G_Startup, G_StartupTimeoutMs, G_StartupPollMs
     StopStartupReadiness()
     ep := ResolveControllerEndpoint()
     G_Startup := DeskStartup(ep.host, ep.port, ep.token, G_StartupTimeoutMs, G_StartupPollMs, CompleteStartupInitialization)
     if (!G_ServerEnabled) {
         G_Startup.Fail("Preferences unavailable (server disabled)")
+        return
+    }
+    if (G_ServerStatus == "Config error") {
+        configErr := (G_LastControllerError != "") ? G_LastControllerError : "Config error"
+        G_Startup.Fail(configErr)
+        G_ServerStatus := "Config error"
+        UpdateTrayMenu()
+        UpdateTrayIcon()
         return
     }
     if !EnsureControllerProcess() {
@@ -2364,7 +2383,9 @@ StopStartupReadiness() {
 }
 
 RetryStartupPreferences() {
-    global G_ServerEnabled, G_Startup, G_StartupTimeoutMs, G_StartupPollMs
+    global G_ServerEnabled, G_ServerStatus, G_Startup, G_StartupTimeoutMs, G_StartupPollMs
+    if (G_ServerStatus == "Config error")
+        LoadServerConfig()
     if (G_ServerEnabled) {
         StartServerProcess()
         return
